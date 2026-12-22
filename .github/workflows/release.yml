@@ -56,7 +56,7 @@ jobs:
           status="$(curl -sS -o response.json -w '%{http_code}' \
             -H "Authorization: Bearer $oidc_token" \
             --form-string "metadata=$metadata" -F "files=@even_time_any.whl" \
-            https://api.orcaslicer.com/api/v1/plugin-publish/plugins/PLUGIN_ID_OF_EVEN_TIME/releases)"
+            https://api.orcaslicer.com/api/v1/plugin-publish/plugins/318f068e-8fac-4b71-a41d-c995df9d6417/releases)"
           # the response holds the review results meant for the plugin owner; the logs are public
           if [ "$status" != "201" ]; then
             echo "::error::Orca Cloud returned HTTP $status"

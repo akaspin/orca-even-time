@@ -17,7 +17,7 @@ of every layer as sliced and with Even Time. The peaks are the layers that close
 
 ## Install
 
-From Orca Cloud: subscribe to [Even Time](https://cloud.orcaslicer.com/app/plugins/plugin-hub/PLUGIN_ID_OF_EVEN_TIME),
+From Orca Cloud: subscribe to [Even Time](https://cloud.orcaslicer.com/app/plugins/plugin-hub/318f068e-8fac-4b71-a41d-c995df9d6417),
 sign in to OrcaSlicer with the same account, File -> Plugins -> activate Even Time, then step 3 below.
 
 From a file:
