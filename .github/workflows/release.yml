@@ -1,0 +1,66 @@
+# Runs when a GitHub release vX.Y.Z is published: builds the plugin, runs the tests, attaches
+# even_time.whl to the release (File -> Plugins -> Install local plugin) and, when the repository
+# variable ORCACLOUD is "1", publishes the same wheel to Orca Cloud.
+# Orca Cloud trusts a short-lived GitHub OIDC token (audience "orcacloud") from a release run of the
+# repository connected to the plugin under Edit plugin -> GitHub publishing; no secrets.
+# Steps: https://cloud.orcaslicer.com/wiki/#publish-from-github
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag must match the plugin version
+        run: |
+          set -euo pipefail
+          want="$(sed -n 's/^# version = "\(.*\)"$/\1/p' even_time/__init__.py | head -n1)"
+          [ "${TAG#v}" = "$want" ] || { echo "::error::tag $TAG != plugin version $want"; exit 1; }
+      - name: Tests
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q tests
+      - name: Build
+        run: |
+          python build.py
+          cp dist/*.whl even_time.whl
+          cp even_time.whl even_time_any.whl
+      - name: Attach the plugin to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" even_time.whl --clobber
+      - name: Publish to Orca Cloud
+        if: ${{ vars.ORCACLOUD == '1' }}
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+          notes="$(jq -r '.release.body // ""' "$GITHUB_EVENT_PATH" | head -c 4000)"
+          metadata="$(jq -cn --arg version "${TAG#v}" --arg changelog "$notes" \
+            '{version: $version} + (if $changelog == "" then {} else {changelog: $changelog} end)')"
+          status="$(curl -sS -o response.json -w '%{http_code}' \
+            -H "Authorization: Bearer $oidc_token" \
+            --form-string "metadata=$metadata" -F "files=@even_time_any.whl" \
+            https://api.orcaslicer.com/api/v1/plugin-publish/plugins/PLUGIN_ID_OF_EVEN_TIME/releases)"
+          # the response holds the review results meant for the plugin owner; the logs are public
+          if [ "$status" != "201" ]; then
+            echo "::error::Orca Cloud returned HTTP $status"
+            jq -c '.error // .' response.json || true
+            exit 1
+          fi
+          jq -c --arg status "$status" '{status: $status, version, level: .security.level}' response.json
