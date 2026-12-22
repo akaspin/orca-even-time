@@ -202,6 +202,38 @@ def curve(z, t, slope):
     return out
 
 
+ROUND = 4.0                                          # mm to each side over which the bends of the curve are rounded
+
+
+def soft(z, t, slope):
+    """curve() without its bends. Where two gradients meet, and on top of a long layer, `curve` turns at once, and a
+    turn is seen before a slope is: the curve is averaged over ROUND mm to each side and lifted where that took it
+    below t."""
+    n = len(z)
+    if n < 3:
+        return curve(z, t, slope)
+    near = []
+    for i in range(n):
+        a = b = i
+        while a > 0 and z[i] - z[a - 1] < ROUND:
+            a -= 1
+        while b < n - 1 and z[b + 1] - z[i] < ROUND:
+            b += 1
+        r = min(ROUND, z[i] - z[0], z[-1] - z[i])            # as far up as down, or a slope would bend at the ends
+        w = [(j, (1 + math.cos(math.pi * (z[j] - z[i]) / r)) * (z[min(j + 1, n - 1)] - z[max(j - 1, 0)])) for j in range(a, b + 1)
+             if r > 0 and abs(z[j] - z[i]) < r] or [(i, 1.0)]
+        k = sum(q for _, q in w); near.append([(j, q / k) for j, q in w])
+    want = [math.log(max(q, 0.1)) for q in t]; up = want[:]
+    for _ in range(12):
+        c = [math.log(q) for q in curve(z, [math.exp(q) for q in up], slope)]
+        out = [sum(c[j] * q for j, q in w) for w in near]
+        low = [a - b for a, b in zip(want, out)]
+        if max(low) < 0.002:
+            break
+        up = [a + max(0.0, b) for a, b in zip(up, low)]
+    return [max(a, math.exp(b)) for a, b in zip(t, out)]
+
+
 BRIEF = 1.0                                          # mm; slow layers over less than twice this are a groove, not the part's shape
 DRIFT = 1.0                                          # %/mm; a part whose own time changes this fast gets no level stretch
 
@@ -222,7 +254,7 @@ def goals(z, t, slope, level):
             for j in at:
                 if abs(z[j] - z[i]) <= r:
                     out[j] = max(out[j], t[i])
-    return curve(z, out, slope)
+    return soft(z, out, slope)
 
 
 def _f(v, n=3):

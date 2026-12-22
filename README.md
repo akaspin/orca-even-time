@@ -5,7 +5,7 @@ An OrcaSlicer plugin against horizontal lines on walls that come from uneven lay
 A layer that takes much longer or shorter than the one below cools differently and leaves a line around
 the part: over a hole, at a solid layer, where one of the parts on the plate ends. Even Time measures the
 time of every layer and prints a small tower beside the part that takes up the difference, so the layer
-time changes gradually. It does not become equal everywhere: where the part itself gets quicker, as a
+time changes gradually, as one soft wave without bends. It does not become equal everywhere: where the part itself gets quicker, as a
 pyramid does, or a neighbour ends, the time comes down over a long stretch of height. Around a single slow
 layer (a bridge over a hole), which would leave one deep groove, the layers are level. The moves of the part
 itself stay as they are.

@@ -211,16 +211,25 @@ def test_a_part_that_gets_quicker_gets_a_gradient_not_a_level():
     """A pyramid beside the frame."""
     t = [30 * math.exp(-.02 * z) for z in Z]; t[20] = t[80] = 38.0
     g = goal(t)
-    assert g == lt.curve(Z, t, SLOPE) and min(g[21:80]) < 33
+    assert g == lt.soft(Z, t, SLOPE) and min(g[21:80]) < 35
     slow = [20.0 + i * .01 for i in range(N)]
-    assert goal(slow) == slow
+    assert goal(slow) == pytest.approx(slow)
 
 
 def test_solid_layers_at_the_ends_are_no_groove():
     t = [20.0] * N; t[0:3] = t[-3:] = [40.0] * 3
-    assert goal(t) == lt.curve(Z, t, SLOPE) and min(goal(t)) < 31
+    assert goal(t) == lt.soft(Z, t, SLOPE) and min(goal(t)) < 32
 
 
 def test_where_a_neighbour_ends_the_gradient_is_long():
     g = goal([40.0] * 50 + [20.0] * 50)
-    assert g[49] == 40 and g[50] < 40 and g[74] == pytest.approx(40 * math.exp(-SLOPE / 100 * 5), rel=.01)
+    assert g[49] == 40 and g[50] < 40 and g[74] == pytest.approx(40 * math.exp(-SLOPE / 100 * 5), rel=.03)
+
+
+def test_the_curve_has_no_bends():
+    """V-shaped valleys and tops are rounded: the slope itself changes gradually, and no layer falls below its own time."""
+    t = [20.0] * 200; t[60] = 34.0; t[150] = 40.0; z = [round(H * (i + 1), 3) for i in range(200)]
+    turn = lambda g: max(abs(math.log(g[i + 1] * g[i - 1] / g[i] ** 2)) / H ** 2 for i in range(2, 198))
+    sharp, g = lt.curve(z, t, SLOPE), lt.soft(z, t, SLOPE)
+    assert turn(g) < turn(sharp) / 6 and steepest(g) <= SLOPE / 100 * H * 42
+    assert all(a >= b for a, b in zip(g, t)) and sum(g) < sum(sharp) * 1.05

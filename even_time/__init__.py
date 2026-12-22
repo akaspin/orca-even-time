@@ -5,7 +5,7 @@
 # name = "Even Time"
 # description = "Smooths the layer-time graph of the whole slice with a sacrificial tower: its own beside the part, or the prime tower of a multi-filament print, continued to the top. Has to be the last plugin in the list."
 # author = "akaspin"
-# version = "0.1.0"
+# version = "0.1.1"
 # type = "slicing-pipeline"
 # ///
 """Even Time (slicing pipeline, psGCodePostProcess)."""
