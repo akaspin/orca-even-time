@@ -5,7 +5,7 @@
 # name = "Even Time"
 # description = "Smooths the layer-time graph of the whole slice with a sacrificial tower: its own beside the part, or the prime tower of a multi-filament print, continued to the top. Has to be the last plugin in the list."
 # author = "akaspin"
-# version = "0.1.1"
+# version = "0.1.2"
 # type = "slicing-pipeline"
 # ///
 """Even Time (slicing pipeline, psGCodePostProcess)."""
@@ -35,7 +35,7 @@ def _load(name, file):
 
 # the same as OPTIONS in the core; not read from there: Orca asks for them while it loads the plugin,
 # and an import at that moment brings up a permission dialog
-_DEFAULTS = {"slope": 3.0, "level": 12.0, "max_s": 60.0, "speed_min": 5.0, "pause": True, "gap": 6.0}
+_DEFAULTS = {"slope": 3.0, "level": 0.0, "max_s": 60.0, "speed_min": 5.0, "pause": True, "gap": 6.0}
 
 _CONFIG_UI = """
 <style>
@@ -65,7 +65,7 @@ _CONFIG_UI = """
   <span class="hint">how much the layer time may change per millimetre of height. Lower = a longer, softer gradient and more time added; too high = soft bands on the walls</span></div>
 <div class="row"><label for="level">Level around a slow layer</label>
   <span><input type="number" id="level" min="0" max="1000" step="1"><span class="unit">mm</span></span>
-  <span class="hint">a single slow layer (a bridge, a solid layer) on an even wall leaves one deep groove: the layers so far above and below it take as long as it does, the gradient begins after that; less where the part itself gets quicker</span></div>
+  <span class="hint">the layers so far above and below a single slow layer (a bridge, a solid layer) on an even wall take as long as it does, the gradient begins after that; 0 = the gradient begins at once</span></div>
 <div class="row"><label for="max_s">Longest layer that counts</label>
   <span><input type="number" id="max_s" min="5" max="600" step="5"><span class="unit">s</span></span>
   <span class="hint">longer layers count as this long and stay visible as a line; lower = less time added next to slow layers</span></div>
@@ -115,6 +115,113 @@ _CONFIG_UI = """
 """
 
 
+_PANEL_HTML = """
+<style>
+  body { font: 13px var(--orca-font, -apple-system, sans-serif); color: var(--orca-fg, #222);
+         background: var(--orca-bg, #fff); margin: 0; padding: 8px 12px; }
+  .top { display: flex; justify-content: space-between; gap: 12px; }
+  .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pct { color: var(--orca-muted, #888); }
+  .bar { height: 6px; margin-top: 7px; border-radius: 3px; background: var(--orca-border, #ddd); overflow: hidden; }
+  .fill { height: 100%; width: 0; background: var(--orca-accent, #009688); transition: width .2s; }
+  .done .fill { background: var(--orca-muted, #888); }
+</style>
+<div id="box"><div class="top"><span class="text" id="text">Even Time</span><span class="pct" id="pct"></span></div>
+<div class="bar"><div class="fill" id="fill"></div></div></div>
+<script>
+  var timer = null;
+  function show(s) {
+    if (!s) return;
+    document.getElementById("text").textContent = s.text || "";
+    document.getElementById("pct").textContent = s.done ? "" : Math.round(100 * (s.p || 0)) + " %";
+    document.getElementById("fill").style.width = (100 * (s.p || 0)) + "%";
+    document.getElementById("box").className = s.done ? "done" : "";
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (s.done) timer = setTimeout(function () { window.orca.postMessage({hide: s.run}); }, s.hold_ms || 8000);
+  }
+  window.orca.onMessage(show);
+  window.orca.postMessage({want: "state"});
+</script>
+"""
+
+
+class _Panel:
+    """A small panel under the 3D view while Even Time works: stage and share done, then the
+    result for a few seconds. Only the non-blocking calls (create_dock_panel, post, show, hide) are
+    made from the slicing step: a blocking one there can deadlock Orca (the window may be waiting
+    for the slicing thread)."""
+
+    def __init__(self):
+        self.h = None
+        self.state = {"p": 0.0, "text": "", "done": False, "run": 0}
+        self.sent = None
+
+    def _ui(self):
+        return getattr(getattr(orca, "host", None), "ui", None)
+
+    def _on_message(self, data):            # the UI thread
+        if not isinstance(data, dict) or self.h is None:
+            return
+        if data.get("want"):
+            self.h.post(self.state)
+        elif "hide" in data and data["hide"] == self.state["run"] and self.state["done"]:
+            self.h.hide()
+
+    def _on_close(self):
+        self.h = None
+
+    def start(self):
+        self.state = {"p": 0.0, "text": "Even Time: starting", "done": False, "run": self.state["run"] + 1}
+        self.sent = None
+        ui = self._ui()
+        if ui is None:
+            return
+        try:
+            if self.h is not None and self.h.is_open():
+                self.h.show()
+                self.h.post(self.state)
+            else:
+                self.h = ui.create_dock_panel(_PANEL_HTML, title="Even Time", width=420, height=70,
+                                              on_message=self._on_message, on_close=self._on_close, dock="bottom")
+        except Exception:
+            self.h = None
+
+    def progress(self, p, text):
+        self.state.update(p=p, text="Even Time: " + text)
+        key = (int(p * 100), text)
+        if self.h is not None and key != self.sent:
+            self.sent = key
+            try:
+                self.h.post(self.state)
+            except Exception:
+                pass
+
+    def finish(self, text):
+        self.state.update(p=1.0, text=text, done=True)
+        if self.h is not None:
+            try:
+                self.h.post(self.state)
+            except Exception:
+                pass
+
+
+_PANEL = _Panel()
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _clock(s):
+    m = int(round(s / 60))
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def _result_line(rep):
+    a, b = rep["time"]
+    return f"layer times differ by {rep['jump'][1]:.1f} s at most (were {rep['jump'][0]:.0f}); time {_clock(a)} -> {_clock(b)}"
+
+
 class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
     def get_name(self):
         return "Even Time"
@@ -132,12 +239,20 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
         if ctx.step != orca.slicing.Step.psGCodePostProcess or not ctx.gcode_path:
             return orca.ExecutionResult.success()
         old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        self._last = None
+
+        def progress(p, text):
+            if ctx.cancelled():
+                raise _Cancelled
+            _PANEL.progress(p, text)
+
         try:
             es, et = _load("et_even_speed", "even_speed.py"), _load("et_core", "even_time.py")
             with open(ctx.gcode_path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
                 g = f.read()
             if et.STAMP in g[:4000]:
                 return orca.ExecutionResult.skipped("Even Time: already applied")
+            _PANEL.start()
             try:
                 c = self.get_config() or {}
                 c = json.loads(c) if isinstance(c, str) else c
@@ -145,19 +260,40 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
             except (TypeError, ValueError):
                 c = {}
             try:
-                out, rep = et.build(g, es, c)
+                out, rep = et.build(g, es, c, progress)
+            except _Cancelled:
+                _PANEL.finish("Even Time: slicing cancelled, nothing changed")
+                return orca.ExecutionResult.skipped("Even Time: cancelled")
             except et.Needless as e:
+                _PANEL.finish(f"Even Time: {e}")
                 return orca.ExecutionResult.success(f"Even Time: no tower, {e}")
             except et.Unsuited as e:            # fatal: a recoverable failure is only logged
+                _PANEL.finish(f"Even Time: {e}")
                 return orca.ExecutionResult.failure(orca.PluginResult.FatalError, f"Even Time: {e}")
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
                 f.write(out)
+            self._last = _result_line(rep)
+            _PANEL.finish("Even Time: " + self._last)
             return orca.ExecutionResult.success("Even Time: " + rep["text"])
         except Exception:
+            _PANEL.finish("Even Time failed")
             return orca.ExecutionResult.failure(orca.PluginResult.FatalError,
                                                 "Even Time failed:\n" + traceback.format_exc())
         finally:
             sys.dont_write_bytecode = old
+
+    def on_lifecycle_event(self, event, context):
+        # SlicingJobComplete comes on the UI thread: a notification is safe there (not from the step)
+        ev = getattr(getattr(orca, "LifecycleEvent", None), "SlicingJobComplete", None)
+        if event != ev:
+            return
+        line, self._last = getattr(self, "_last", None), None
+        ui = getattr(getattr(orca, "host", None), "ui", None)
+        if line and ui is not None and hasattr(ui, "NotificationLevel"):
+            try:
+                ui.push_notification(ui.NotificationLevel.RegularNotificationLevel, "Even Time: " + line)
+            except Exception:
+                pass
 
 
 @orca.plugin

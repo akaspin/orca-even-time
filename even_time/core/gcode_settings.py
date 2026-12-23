@@ -206,11 +206,11 @@ def _pwm(pct):
 class _Unit:
     """One feedrate: the line that sets it and the moves that run at it."""
     __slots__ = ("line", "f", "feature", "extrude", "wipe", "inline", "length", "e", "layer", "tool",
-                 "f_new", "xs")
+                 "f_new", "xs", "bare")
 
     def __init__(self, line, f, feature, wipe, inline, layer, tool):
         self.line, self.f, self.feature, self.wipe, self.inline = line, f, feature, wipe, inline
-        self.layer, self.tool = layer, tool
+        self.layer, self.tool, self.bare = layer, tool, False
         self.extrude, self.length, self.e, self.f_new, self.xs = False, 0.0, 0.0, f, None
 
     def time(self, f=None):
@@ -282,6 +282,10 @@ def parse(lines, area):
             d = math.sqrt((nx - x) ** 2 + (ny - y) ** 2 + (nz - z) ** 2)
         if d == 0.0:
             d = abs(e)                    # retraction: Orca times it by the E distance
+        if e > 0 and d > 0 and has_xyz and not wipe and cur.layer != layer:
+            cur = _Unit(i, cur.f, feature, False, False, layer, tool)      # a vase goes on to the next layer without an F
+            cur.bare = True
+            units.append(cur)
         cur.length += d
         if e > 0 and d > 0 and has_xyz and not cur.wipe and not cur.inline:
             cur.extrude = True
@@ -438,10 +442,11 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
 
     # write feedrates
     changed = 0
-    for u in units:
-        if abs(u.f_new - u.f) > 0.5:
+    for n, u in enumerate(units):
+        if abs(u.f_new - (units[n - 1].f_new if u.bare else u.f)) > 0.5:
             ln = lines[u.line]
             code, sep, comment = ln.partition(";")
+            code = f"{code.rstrip()} F0" if u.bare else code
             fv = f"{u.f_new:.0f}" if abs(u.f_new - round(u.f_new)) < 1e-6 else f"{u.f_new:.3f}".rstrip("0").rstrip(".")
             lines[u.line] = _F.sub("F" + fv, code, count=1) + sep + comment
             changed += 1

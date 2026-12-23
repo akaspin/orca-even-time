@@ -107,7 +107,7 @@ def test_plugin_answers_orca(tmp_path, text, status):
     import orca_plugin_host as host
     plugin = host.load_plugin("even_time")["Even Time"]
     f = tmp_path / "a.gcode"; f.write_text(text)
-    ctx = type("Ctx", (), {"step": host._orca().slicing.Step.psGCodePostProcess, "gcode_path": str(f)})()
+    ctx = type("Ctx", (), {"step": host._orca().slicing.Step.psGCodePostProcess, "gcode_path": str(f), "cancelled": lambda self: False})()
     r = plugin().execute(ctx)
     assert status in str(r.__dict__).lower() and "Traceback" not in str(r.__dict__), r.__dict__
 
@@ -199,9 +199,11 @@ def test_no_waits_for_a_filament_without_need(share, order, parts):
 
 def test_around_single_slow_layers_the_times_are_level():
     """The frame with holes: a bridge layer takes 38 s, the wall around it 20."""
+    LEVEL = 12.0
     t = [20.0] * N; t[60] = 38.0; t[90] = 30.0
-    g = goal(t)
+    g = lt.goals(Z, t, SLOPE, LEVEL)
     assert all(g[i] == pytest.approx(38) for i in range(N) if abs(Z[i] - Z[60]) <= LEVEL)
+    assert min(goal(t)) < 30                                                            # by default the gradient begins at once
     t = [20.0] * 500; t[250] = 38.0
     z = [round(H * (i + 1), 3) for i in range(500)]; g = lt.goals(z, t, SLOPE, LEVEL)
     assert g[0] == g[-1] == 20.0 and steepest(g) <= SLOPE / 100 * H * 38 + 1e-9          # a tall part is not slowed to the ends
@@ -210,15 +212,16 @@ def test_around_single_slow_layers_the_times_are_level():
 def test_a_part_that_gets_quicker_gets_a_gradient_not_a_level():
     """A pyramid beside the frame."""
     t = [30 * math.exp(-.02 * z) for z in Z]; t[20] = t[80] = 38.0
-    g = goal(t)
+    g = lt.goals(Z, t, SLOPE, 12.0)
     assert g == lt.soft(Z, t, SLOPE) and min(g[21:80]) < 35
     slow = [20.0 + i * .01 for i in range(N)]
-    assert goal(slow) == pytest.approx(slow)
+    assert lt.goals(Z, slow, SLOPE, 12.0) == pytest.approx(slow)
 
 
 def test_solid_layers_at_the_ends_are_no_groove():
     t = [20.0] * N; t[0:3] = t[-3:] = [40.0] * 3
-    assert goal(t) == lt.soft(Z, t, SLOPE) and min(goal(t)) < 32
+    g = lt.goals(Z, t, SLOPE, 12.0)
+    assert g == lt.soft(Z, t, SLOPE) and min(g) < 32
 
 
 def test_where_a_neighbour_ends_the_gradient_is_long():
@@ -233,3 +236,105 @@ def test_the_curve_has_no_bends():
     sharp, g = lt.curve(z, t, SLOPE), lt.soft(z, t, SLOPE)
     assert turn(g) < turn(sharp) / 6 and steepest(g) <= SLOPE / 100 * H * 42
     assert all(a >= b for a, b in zip(g, t)) and sum(g) < sum(sharp) * 1.05
+
+
+def closing_gcode(*behind):
+    """Two layers; `behind` is what the slicer writes behind the mark of the second one."""
+    lines = ["; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "; LAYER_HEIGHT: 0.2", ";_SET_FAN_SPEED_CHANGING_LAYER", "G1 E.4 F1800", "; FEATURE: Outer wall",
+             "G1 X20 Y0 E1 F3000", "; CHANGE_LAYER", "; Z_HEIGHT: 0.4", "; LAYER_HEIGHT: 0.2", *behind, "M73 L2", ";_SET_FAN_SPEED_CHANGING_LAYER",
+             "G1 Z0.4 F60000", "G1 X0 Y0 E1", "; filament end gcode"]
+    layers, _ = lt.scan(lines, {"use_relative_e_distances": "1"})
+    return lines, layers[0]
+
+
+def test_the_tower_goes_behind_the_walls_after_the_retraction():
+    """In front of them it put off all walls but those a layer begins with: printed, 17 s between two layers instead of 38."""
+    wipe = ["G1 E-.3 F1800", "; WIPE_START", "G1 F6000", "G1 X18 Y0 E-.1", "; WIPE_END", "; stop printing object, unique label id: 8", "M625"]
+    lines, la = closing_gcode(*wipe)
+    a, b, c = la["over"]
+    assert lines[a] == "; CHANGE_LAYER" and lines[b:c] == wipe and la["close"]["debt"] == pytest.approx(.4)
+    assert la["close"]["feat"] == "; FEATURE: Outer wall" and la["close"]["feed"] == 6000 and la["close"]["z"] == .2
+
+
+def test_a_progress_line_inside_the_retraction():
+    """Orca puts M73 anywhere, inside a wipe too: the tower went there, and the part was printed 0.1 mm short of filament after."""
+    wipe = ["G1 E-.3 F1800", "; WIPE_START", "G1 F6000", "G1 X18 Y0 E-.1", "M73 P61 R31", "; WIPE_END", "M625"]
+    lines, la = closing_gcode(*wipe)
+    assert lines[la["over"][1]:la["over"][2]] == wipe and la["close"]["debt"] == pytest.approx(.4)
+    lines, la = closing_gcode("G1 E-.3 F1800", "; WIPE_START", "G1 X18 Y0 E-.05", "M620 S1A", "G1 X17 Y0 E-.05", "; WIPE_END")
+    assert lines[la["over"][1]:la["over"][2]] == ["G1 E-.3 F1800"] and la["close"]["debt"] == pytest.approx(.3)      # what stays in front
+
+
+def test_back_to_where_the_print_goes_on():
+    """The next layer may begin right where this one ended: without a way back the line started at the tower."""
+    lines, la = closing_gcode("G1 E-.4 F1800")
+    assert la["close"]["xy"] == (20, 0) and la["close"]["back"]
+    o = lt.block(la["close"], False, [("G1", 90, 0, None, None, 0), ("G1", 99, 0, None, None, 2)], .5, 20, 0)[0]
+    i = max(k for k, q in enumerate(o) if q.startswith("G1 X"))
+    assert o[i].startswith("G1 X20 Y0 F") and o[i + 1] == f"G1 Z{la['close']['prev_z']:g}"
+    lines, la = closing_gcode("G1 E-.4 F1800", "G1 X3 Y3 F60000")
+    assert not la["close"]["back"]
+
+
+def test_a_vase_is_left_alone():
+    with pytest.raises(lt.Needless, match="vase"):
+        lt.build("", type("Es", (), {"parse_config": staticmethod(lambda text: {"spiral_mode": "1"})}))
+
+
+def test_a_layer_that_ends_without_a_retraction():
+    lines, la = closing_gcode()
+    assert la["over"][1] == la["over"][2] and la["close"]["debt"] == 0
+    lines, la = closing_gcode("G1 X5 Y5 F60000")                        # a move to the next layer's start is not ours to pass
+    assert la["over"][1] == la["over"][2]
+
+
+def support_layers(n=12, h=0.2, own=(4, 7)):
+    """Layers of a part; behind some of them a layer of support alone, 0.06 mm up."""
+    out = []
+    def layer(z, h, feat, x):
+        return ["; CHANGE_LAYER", f"; Z_HEIGHT: {z:g}", f"; LAYER_HEIGHT: {h:g}", ";_SET_FAN_SPEED_CHANGING_LAYER", f"G1 Z{z:g} F60000", f"; FEATURE: {feat}", f"G1 X{x} Y0 E1 F3000"]
+    for i in range(1, n + 1):
+        out += layer(i * h, h - .06 if i - 1 in own else h, "Outer wall", 20 * (i % 2))
+        if i in own:
+            out += layer(i * h + .06, .06, "Support", 30)
+    return out + ["; filament end gcode"]
+
+
+def test_support_layers_between_those_of_the_part_belong_to_the_next_one():
+    lines = support_layers(); layers, _ = lt.scan(lines, {"use_relative_e_distances": "1"})
+    assert len(layers) == 12 and [round(la["h"], 3) for la in layers] == [.2] * 12
+    assert layers[4]["z"] == 1.0 and lines[layers[4]["start"] + 1] == "; Z_HEIGHT: 0.86" and layers[4]["mark"] == 4 and layers[5]["mark"] == 6
+    assert lines[layers[3]["over"][0] + 1] == "; Z_HEIGHT: 0.86"                  # the tower goes in front of the support's layer
+
+
+def test_a_raft_keeps_its_layers():
+    lines = [q.replace("Outer wall", "Support") if i < 21 else q for i, q in enumerate(support_layers(own=()))]
+    assert len(lt.scan(lines, {"use_relative_e_distances": "1"})[0]) == 12
+
+
+def test_layers_of_two_parts_a_hair_apart_are_one():
+    """Precise Z height: 7.19 of one part, 7.2 of the other. A tower layer each made the jump larger, 15 -> 21 s."""
+    keys = ("start", "at", "feed", "acc", "feat", "width", "debt", "prev_z", "fil", "mark", "xy")
+
+    def la(z, h, *objs):
+        return {**{k: z for k in keys}, "z": z, "h": h, "part": True, "walls": [], "purges": [], "changes": 0, "outer": 1.0, "objs": dict.fromkeys(objs, z)}
+    got = lt.joined([la(.2, .2, "a", "b"), la(.4, .2, "a", "b"), la(.59, .19, "a"), la(.6, .2, "b"), la(.77, .18, "a"), la(.8, .2, "b")])
+    assert [q["z"] for q in got] == [.2, .4, .6, .8] and got[2]["start"] == .59 and set(got[2]["objs"]) == {"a", "b"} and got[2]["outer"] == 2
+    assert [round(q["h"], 3) for q in got] == [.2, .2, .2, .2]
+    same = lt.joined([la(.2, .2, "a"), la(.4, .2, "a"), la(.45, .05, "a"), la(.65, .2, "a")])          # one part, a thin layer of its own
+    assert len(same) == 4
+
+
+def test_parts_that_take_turns_get_each_its_own_even_time():
+    """Layers of 0.2 and 0.12 mm on one plate: between two layers of the second part passed 5 s and 44 s by turns."""
+    z = sorted({round(.2 * i, 2) for i in range(1, 61)} | {round(.12 * i, 2) for i in range(1, 101)})
+    big = [i for i, q in enumerate(z) if abs(q / .2 - round(q / .2)) < 1e-6]; small = [i for i, q in enumerate(z) if abs(q / .12 - round(q / .12)) < 1e-6]
+    lt = [40.0 * (i in big) + 5.0 * (i in small) for i in range(len(z))]; tr = {"big": [(i, 0.0) for i in big[1:]], "small": [(i, 40.0 * (i in big)) for i in small[1:]]}
+
+    def jump(t, k):
+        w = [min(60.0, c) for *_, c in lt_.rounds(tr[k], t)]; return max(abs(a - b) for a, b in zip(w, w[1:]))
+    lt_ = globals()["lt"]
+    assert jump(lt, "small") > 35
+    on = lt_.rungs(z); add = lt_.shares(z, tr, lt, on, 3.0, 0.0, 60.0, True); now = [a + b for a, b in zip(lt, add)]
+    assert min(add) >= 0 and jump(now, "small") < 1 and jump(now, "big") < 1
+    assert min(on.values()) >= .08 - 1e-6 and max(on.values()) <= .28 + 1e-6 and sum(on.values()) == pytest.approx(z[max(on)])

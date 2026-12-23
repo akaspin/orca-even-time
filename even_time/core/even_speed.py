@@ -316,9 +316,15 @@ def _pace(segs, unslowed, layer_times, sdl):
 
 
 def _mm3_per_mm(segs) -> float:
-    """Median cross-section of the line, mm^3 per mm (flow / speed, from the G-code's E)."""
-    v = [s.flow / s.v_peak for s in segs if s.v_peak > 0 and s.flow > 0]
-    return statistics.median(v) if v else 0.0
+    """Median cross-section of the line, mm^3 per mm (flow / speed, from the G-code's E). A scarf seam grows and
+    fades over many short thin pieces: with them in the median the walls looked half as thick and got 7000 mm/s2 in
+    place of 4000, so there the section is that of the thickest tenth of the length."""
+    v = [(s.flow / s.v_peak, s.length) for s in segs if s.v_peak > 0 and s.flow > 0]
+    if not v:
+        return 0.0
+    if sum(s.length for s in segs if s.e > 0 and abs(s.z - s.z0) > 1e-6) > .01 * sum(n for _, n in v):
+        return _wquant(v, .9)
+    return statistics.median(q for q, _ in v)
 
 
 def _group_stats(segs, cfg_speed, max_vol=None, flow_ratio=1.0, edited=False, layer_times=None, sdl=None):

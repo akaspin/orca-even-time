@@ -28,13 +28,14 @@ import sys
 from pathlib import Path
 
 STAMP = "; even_time"
+MARK = ("; CHANGE_LAYER", "; Z_HEIGHT:", "; LAYER_HEIGHT:")
 LAYER, FAN_MARK = "; CHANGE_LAYER", ";_SET_FAN_SPEED_CHANGING_LAYER"
 WIDTH = WIDTH1 = 0.5                                 # line width of the tower, the slicer's own (nozzle x 1.25); first layer
 TRAVEL, LIFT = 60000, 0.4
 # key: (default, lowest, highest)
 OPTIONS = {
     "slope": (3.0, 0.5, 50.0),             # %/mm, the layer time changes no faster than this
-    "level": (12.0, 0.0, 1000.0),          # mm level above and below a single slow layer on an even wall
+    "level": (0.0, 0.0, 1000.0),           # mm level above and below a single slow layer; a printed gradient was better
     "max_s": (60.0, 5.0, 600.0),           # longer layers count as this long
     "speed_min": (5.0, 2.0, 500.0),        # mm/s on the tower where time is short; its looks do not matter
     "pause": (True, None, None),           # wait above the tower where the slowest tower is not enough
@@ -112,7 +113,9 @@ def scan(lines, cfg):
         elif ln.startswith("; WIPE_TOWER_END") and wall and cur:
             cur["walls"].append(dict(wall, b=i)); wall = None
         if ln.startswith(LAYER):
-            cur = {"start": i, "at": None, "z": None, "h": None, "outer": 0.0, "walls": [], "changes": 0, "purges": []}
+            if layers:
+                layers[-1]["tail"] = dict(feed=feed, acc=acc, feat=feat, width=width, debt=debt, z=z, fil=fil, xy=(x, y))
+            cur = {"start": i, "at": None, "z": None, "h": None, "outer": 0.0, "walls": [], "changes": 0, "purges": [], "part": False, "mark": len(layers), "objs": {}}
             if not layers:
                 debt = 0.0
             layers.append(cur)
@@ -120,8 +123,10 @@ def scan(lines, cfg):
             continue
         elif ln.startswith("; Z_HEIGHT:"):
             cur["z"] = float(ln.split(":")[1])
-        elif ln.startswith("; LAYER_HEIGHT:"):
-            cur["h"] = float(ln.split(":")[1])
+        elif ln.startswith("; LAYER_HEIGHT:"):                 # comes again inside the layer: a thick bridge, a support
+            cur["h"] = cur["h"] or float(ln.split(":")[1])
+        elif ln.startswith("; start printing object"):
+            cur["objs"].setdefault(ln, i)
         elif ln.startswith("; FEATURE:"):
             feat = ln
         elif ln.startswith("; LINE_WIDTH:"):
@@ -129,7 +134,7 @@ def scan(lines, cfg):
         elif i == end:
             cur = None
         elif ln.startswith(FAN_MARK) and cur["at"] is None:
-            cur.update(at=i + 1, feed=feed, acc=acc, feat=feat, width=width, debt=debt, prev_z=z, fil=fil)
+            cur.update(at=i + 1, feed=feed, acc=acc, feat=feat, width=width, debt=debt, prev_z=z, fil=fil, xy=(x, y))
         elif ln.startswith("M204 S"):
             acc = ln.split(";")[0].strip()
         elif ln[:3] in ("G0 ", "G1 ", "G2 ", "G3 "):
@@ -139,6 +144,8 @@ def scan(lines, cfg):
             if e > 0 and debt <= 1e-6 and ("X" in w or "Y" in w):
                 for px, py in ((x, y), (nx, ny)):
                     box = [min(box[0], px), min(box[1], py), max(box[2], px), max(box[3], py)]
+                if feat and not re.search("Support|Skirt|Brim|Prime tower|Anchor", feat):
+                    cur["part"] = True
                 if feat and "uter wall" in feat:
                     cur["outer"] += math.hypot(nx - x, ny - y)
             debt = max(0.0, debt - e)
@@ -154,7 +161,71 @@ def scan(lines, cfg):
         raise Unsuited("several objects printed one after another: switch the print sequence to By layer")
     if str(cfg.get("use_relative_e_distances", "1")).strip() not in ("1", "true", "['1']"):
         raise Unsuited("absolute extrusion is not supported")
+    layers = joined(layers); off = (_nums(cfg.get("z_offset", "0")) or [0.0])[0]
+    for la in layers:
+        la["at_z"] = la["z"] + off                         # the layer marks do not count the Z offset, the moves do
+    closings(lines, layers)
+    for la in layers:
+        la["back"] = goes_on(lines, la["at"])
     return layers, box
+
+
+def joined(layers):
+    """Supports with their own layer height put layers without the part between its layers (0.06 mm, 1 s): each of them
+    belongs to the layer of the part above it. As layers of their own they got a tower too, and what the walls see jumped.
+    So do layers of different parts a hair apart (Precise Z height ends each part with layers of its own: 7.19 and 7.2)."""
+    def join(a, rest, b):
+        b.update({k: a[k] for k in ("start", "at", "feed", "acc", "feat", "width", "debt", "prev_z", "fil", "mark", "xy")},
+                 changes=b["changes"] + sum(q["changes"] for q in rest), outer=b["outer"] + sum(q["outer"] for q in rest), objs={**b["objs"], **{k: i for q in rest for k, i in q["objs"].items()}})
+    top = max((la["h"] or 0.0 for la in layers if la["part"]), default=0.0); out, wait = [], []
+    for la in layers:
+        if not la["part"] and not la["walls"] and not la["purges"]:
+            wait.append(la); continue
+        h = la["z"] - out[-1]["z"] if out else la["z"]
+        if wait and out and out[-1]["part"] and la["part"] and not la["walls"] and h <= top * 1.05:
+            join(wait[0], wait, la); wait = []
+        elif not wait and len(out) > 1 and out[-1]["part"] and la["part"] and not la["walls"] and not out[-1]["walls"] and not la["purges"] and not out[-1]["purges"] \
+                and h <= .3 * top and la["z"] - out[-2]["z"] <= top * 1.05 and la["objs"] and out[-1]["objs"] and not la["objs"].keys() & out[-1]["objs"].keys():
+            a = out.pop(); join(a, [a], la)
+        out += wait + [la]; wait = []
+    out += wait
+    for a, b in zip([{"z": 0.0}] + out, out):             # what the tower has to fill
+        b["h"] = b["z"] - a["z"] if b["z"] - a["z"] > .01 else b["h"] or .2
+    return out
+
+
+PASSING = (";", "M73", "M106", "M107", "M204", "M205", "SET_VELOCITY_LIMIT", "G4", "M400")      # may stand inside a retraction
+
+
+def closings(lines, layers):
+    """Where each layer is over: la["over"] = (first line of the next layer's mark, one past the mark, one past the retraction,
+    wipe and object label the slicer writes behind it) and the state there. A tower in front of the walls puts off all of them
+    but those of a layer that begins with its outer wall (over a hole, the last one of a wall): the nozzle came back there after
+    17 s instead of 38. Behind the walls it delays every layer alike."""
+    for la, nx in zip(layers, layers[1:]):
+        a = b = nx["start"]
+        while b < nx["at"] and lines[b].startswith(MARK):
+            b += 1
+        k = c = b; debt, feed, wipe = la["tail"]["debt"], la["tail"]["feed"], False; x, y = la["tail"]["xy"]; now = (debt, feed, (x, y))      # now: at c
+        while k < nx["at"]:
+            ln = lines[k]
+            if ln.startswith("; WIPE_START"):
+                wipe = True
+            elif ln.startswith("; WIPE_END"):
+                wipe = False; c = k + 1; now = (debt, feed, (x, y))
+            elif ln.startswith("; stop printing object") or ln.startswith("M625"):
+                c = c if wipe else k + 1
+            elif ln[:3] in ("G0 ", "G1 "):
+                w = {q: float(v) for q, v in _W.findall(ln.split(";")[0])}
+                if not wipe and ("X" in w or "Y" in w or "Z" in w or w.get("E", 0.0) > 0):
+                    break
+                debt = max(0.0, debt - w.get("E", 0.0)); feed = w.get("F", feed); x, y = w.get("X", x), w.get("Y", y)
+                if not wipe:
+                    c = k + 1; now = (debt, feed, (x, y))
+            elif ln.strip() and not ln.startswith(PASSING):
+                break
+            k += 1
+        la["over"] = (a, b, c); la["close"] = {**la["tail"], "feed": now[1], "debt": now[0], "xy": now[2], "back": goes_on(lines, c), "h": la["h"], "z": la["z"], "at_z": la["at_z"], "prev_z": la["tail"]["z"]}
 
 
 def slicer_spot(text, sh):
@@ -643,9 +714,25 @@ def bead(w, h):
     return (w - h) * h + math.pi * h * h / 4
 
 
+def goes_on(lines, i):
+    """Does the G-code from line i print on from where the nozzle is, without a move to the place first?"""
+    for ln in lines[i:]:
+        if ln[:3] in ("G0 ", "G1 ", "G2 ", "G3 "):
+            w = dict(_W.findall(ln.split(";")[0]))
+            if "X" in w or "Y" in w:
+                return float(w.get("E", 0)) > 0
+    return False
+
+
+def way_back(la):
+    if not la.get("back"):
+        return []
+    return [f"G1 X{_f(la['xy'][0])} Y{_f(la['xy'][1])} F{TRAVEL}", f"G1 Z{_f(la['prev_z'])}"]
+
+
 def block(la, first, path, width, v, pause):
     """A tower layer put in at the start of a layer; it starts and ends retracted, as it found it."""
-    z = la["z"]; up = max(z, la["prev_z"] if not first else z) + LIFT; debt = la["debt"]
+    z = la["at_z"]; up = max(z, la["prev_z"] if not first else z) + LIFT; debt = la["debt"]
     x0, y0 = path[0][1:3]
     o = ["; FEATURE: Prime tower", f"; LINE_WIDTH: {_f(width)}", "M204 S6000" if first else "M204 S10000",
          f"G1 Z{_f(up)} F{TRAVEL}", f"G1 X{_f(x0)} Y{_f(y0)} F{TRAVEL}", f"G1 Z{_f(z)}"]
@@ -669,6 +756,7 @@ def block(la, first, path, width, v, pause):
     o.append(f"G1 Z{_f(up)} F{TRAVEL}")
     if pause >= 0.05:
         o.append(f"G4 P{pause * 1000:.0f}")
+    o += way_back(la)
     o += [q for q in (la["acc"], la["feat"], la["width"]) if q]
     if la["feed"]:
         o.append(f"G1 F{_f(la['feed'])}")
@@ -689,9 +777,9 @@ def printing_feed(lines, la):
 
 
 def waiting(la, c, pause):
-    """A layer the slicer's tower skips: a pause above the tower, retracted as the layer start is."""
-    up = max(la["z"], la["prev_z"]) + LIFT
-    o = [f"G1 Z{_f(up)} F{TRAVEL}", f"G1 X{_f(c[0])} Y{_f(c[1])} F{TRAVEL}", f"G4 P{pause * 1000:.0f}"]
+    """A pause above the tower on a layer that has none of it, retracted as the layer is there."""
+    up = max(la["at_z"], la["prev_z"]) + LIFT
+    o = [f"G1 Z{_f(up)} F{TRAVEL}", f"G1 X{_f(c[0])} Y{_f(c[1])} F{TRAVEL}", f"G4 P{pause * 1000:.0f}"] + way_back(la)
     return o + ([f"G1 F{_f(la['feed'])}"] if la["feed"] else [])
 
 
@@ -711,7 +799,7 @@ def slowed(lines, la, v, pause):
                 eff = want
             o.append(ln)
         if k == last and pause >= 0.05:
-            z = la["z"]
+            z = la["at_z"]
             o += ["G1 E-.4 F1800", f"G1 Z{_f(z + LIFT)} F1200", f"G4 P{pause * 1000:.0f}", f"G1 Z{_f(z)} F1200", "G1 E.4 F1800"]
         if abs(eff - cur) > .5 or (k == last and pause >= 0.05):
             o.append(f"G1 F{_f(cur)}")
@@ -719,10 +807,68 @@ def slowed(lines, la, v, pause):
     return out
 
 
+# ---- parts with different layer heights ------------------------------------------------------------------------------
+def tracks(layers, cum, starts, swaps):
+    """{part: [(layer, seconds from the start of that layer to the part)]}: parts with different layer heights take
+    turns, and what a wall sees is the time since the nozzle was on the same part the last time."""
+    out = {}
+    for i, (la, a) in enumerate(zip(layers, starts)):
+        for k, at in la["objs"].items() if i else ():            # the first layer is slow for the bed's sake
+            out.setdefault(k, []).append((i, cum[at] - cum[a] - sum(cum[min(q, at)] - cum[p] for p, q in swaps if a <= p < at)))
+    return {k: q for k, q in out.items() if len(q) > 2}
+
+
+def rounds(track, lt):
+    """[(first layer, layer after the last, seconds)] between the visits to a part; the tower stands at the end of a layer."""
+    pre = [0.0] + list(itertools.accumulate(lt))
+    return [(i, j, pre[j] + b - pre[i] - a) for (i, a), (j, b) in zip(track, track[1:])]
+
+
+def rungs(z, wanted=None, thin=.08, thick=.28):
+    """The layers the own tower is printed on, {layer: its thickness there}: the parts' layers may lie 0.04 mm apart."""
+    out, last = {0: z[0]}, z[0]
+    for i in range(1, len(z) - 1):
+        h = z[i] - last
+        if h > thin - 1e-6 and (wanted is None or i in wanted or z[i + 1] - last > thick + 1e-6) or z[i + 1] - last > thick + 1e-6:
+            out[i] = h; last = z[i]
+    return out
+
+
+def shares(z, tr, lt, on, slope, level, max_s, pause):
+    """Seconds to add at the end of the layers (those in `on` first, the others only if a pause is allowed), so that the time between the visits to each part changes softly.
+    A second put between two visits to one part lies between two visits to the others too: it goes where most of them
+    lack it."""
+    add = [0.0] * len(lt)
+    for _ in range(12):
+        now = [a + b for a, b in zip(lt, add)]; need = []
+        for q in tr.values():
+            w = rounds(q, now); t = [min(c, max_s) for _, _, c in w]
+            if steep([z[b] for _, b, _ in w], t, slope / 100):
+                need += [[a, b, g - c] for (a, b, _), c, g in zip(w, t, goals([z[b] for _, b, _ in w], t, slope, level)) if g - c > .05]
+        if not need:
+            break
+        need.sort(key=lambda q: (q[1], q[0])); lack = [[] for _ in lt]
+        for q in need:
+            for i in range(q[0], q[1]):
+                lack[i].append(q)
+        for q in need:
+            spots = [i for i in range(q[0], q[1]) if i in on] or (range(q[0], min(q[1], len(z) - 1)) if pause else [])
+            if q[2] > .05 and spots:
+                i = max(spots, key=lambda i: (sum(min(max(p[2], 0.0), q[2]) for p in lack[i]), i)); d = q[2]; add[i] += d
+                for p in lack[i]:
+                    p[2] -= d
+    return add
+
+
 def build(text, es, opt=None, progress=None):
     """(new g-code, report dict)"""
+    say = progress or (lambda p, text: None); say(0.02, "reading the layers")
     opt = options(opt); slope, level, max_s, v_min = (opt[k] for k in ("slope", "level", "max_s", "speed_min"))
     text = text.replace("\r\n", "\n"); lines = text.split("\n"); cfg = es.parse_config(text); check_last(cfg)
+    if str(cfg.get("belt_printer", "0")).strip() in ("1", "true"):
+        raise Unsuited("belt printers are not supported")
+    if str(cfg.get("spiral_mode", "0")).strip() in ("1", "true"):
+        raise Needless("a spiral vase is one line without an end, there is no place for one in it")
     layers, box = scan(lines, cfg)
     n = len(layers)
 
@@ -738,9 +884,9 @@ def build(text, es, opt=None, progress=None):
 
     v_first, v_max = max(v_min, num("initial_layer_speed", 50.0)), max(v_min, num("wipe_tower_max_purge_speed", 90.0))
     v_first = min(v_first, v_max)
-    t_old, exact = es._times(text, cfg, None)
+    say(0.08, "timing the layers"); t_old, exact = es._times(text, cfg, {"segments": []})
     if not exact:
-        raise Unsuited("this printer's firmware is not in the time model")
+        raise Unsuited("layer times are known for Marlin firmware only (G-code flavor of the printer), Bambu Lab printers included")
     top = max((i for i, la in enumerate(layers) if la["walls"]), default=-1)     # last layer of the slicer's tower
     if top >= 0 and str(cfg.get("wipe_tower_no_sparse_layers", "0")).strip() in ("1", "true"):
         raise Unsuited("the prime tower is lower than the part (No sparse layers): switch that setting off")
@@ -750,7 +896,12 @@ def build(text, es, opt=None, progress=None):
     def layer_times(cum, starts, ends, swaps):
         return [cum[b] - cum[a] - sum(cum[min(q, b)] - cum[p] for p, q in swaps if a <= p < b) for a, b in zip(starts, ends)]
 
-    seen, whole = walls(lines, layers)
+    say(0.2, "comparing the walls"); seen, whole = walls(lines, layers)
+    tr = tracks(layers, cum, at, swaps); gaps = [b - a > 1 for q in tr.values() for (a, _), (b, _) in zip(q, q[1:])]
+    if top >= 0 or sum(gaps) <= .05 * len(gaps):             # else the parts take turns
+        tr = {}
+        if sum(k > 1 for k in seen) > .25 * n:
+            raise Needless("the parts have different layer heights and the G-code does not say which part a line belongs to: switch Label objects on")
     since = lambda s: [sum(s[i - k + 1:i + 1]) for i, k in enumerate(seen)]      # time since the walls of layer i were printed last
     was = [min(q, max_s) for q in since(layer_times(cum, at, at[1:], swaps))]
     # a bend of the whole outline changes its length by more than a millimetre, a ledge the layer time too
@@ -760,9 +911,18 @@ def build(text, es, opt=None, progress=None):
     edges = [i for i in edges if i - 1 not in edges]         # a ledge is seen from the layer above it too
     cut = sorted(set(edges) | {i for i in range(1, n - 1) if not whole[i]})
     parts = [(a, b, steep([la["z"] for la in layers[a:b]], was[a:b], slope / 100)) for a, b in zip([1] + [i + 1 for i in cut], [i + 1 for i in cut] + [n])]
+    zs, on = [la["z"] for la in layers], None
+    if tr:
+        edges, whole = [], [True] * n; lt = layer_times(cum, at, at[1:], swaps)
+        add = shares(zs, tr, lt, rungs(zs), slope, level, max_s, opt["pause"]); last = max((i for i in range(n) if add[i] > .05), default=0)
+        parts = [(1, n, last > 0)]; on = rungs(zs[:last + 2], {i for i in range(n) if add[i] > .05})
+        for i, h in on.items():
+            layers[i]["h"] = layers[i]["close"]["h"] = h
     if not any(q for _, _, q in parts):
         raise Needless("no wall has a jump in layer time to smooth, no tower needed")
     high = max(b for _, b, q in parts if q)                  # no tower above the last wall that needs it
+    if tr:
+        high = max(on) + 1
     hold = held(lines, layers, swaps, cum, parts, slope, level, max_s) if top >= 0 and opt["pause"] else [0.0] * n
     paths = [None] * n; widths = [WIDTH] * n; v = [v_max] * n; v_top = [v_max] * n
     if top < 0:
@@ -809,8 +969,16 @@ def build(text, es, opt=None, progress=None):
     def assemble():
         out, spans, pos = [], [], 0
         for i, la in enumerate(layers):
-            if i >= max(high, top + 1):
+            if i >= max(high, top + 1) or on and i not in on and pause[i] < .05:
                 spans.append([]); continue
+            if top < 0:
+                if i < n - 1:
+                    p, m, q = la["over"]; out += lines[pos:p] + lines[m:q]; pos = q
+                    b, a1, b1 = block(la["close"], i == 0, paths[i], widths[i], v[i], pause[i]) if not on or i in on else (waiting(la["close"], c, pause[i]), 0, 0)
+                    spans.append([(len(out) + a1, len(out) + b1)]); out += b + lines[p:m]
+                else:
+                    spans.append([])                       # nothing comes after the last layer
+                continue
             if i > top:
                 out += lines[pos:la["at"]]; pos = la["at"]
                 b, p, q = block(la, i == 0, paths[i], widths[i], v[i], pause[i])
@@ -831,21 +999,25 @@ def build(text, es, opt=None, progress=None):
         out += lines[pos:]
         new = "\n".join(out); t = es._times(new, cfg, None)[0]
         cum = [0.0] + list(itertools.accumulate(t))
-        starts = [k for k, ln in enumerate(out) if ln.startswith(LAYER)]
+        starts = [k for k, ln in enumerate(out) if ln.startswith(LAYER)]; starts = [starts[la["mark"]] for la in layers]
         stop = len(out) - (len(lines) - layers[-1]["end"])
         ends = starts[1:] + [stop]
         return new, t, layer_times(cum, starts, ends, changes(out)), [sum(cum[b] - cum[a] for a, b in s) for s in spans]
 
-    new, t, lt, tw = assemble(); least = lt[:]; lt0 = since(lt)
+    say(0.35, "building the tower"); new, t, lt, tw = assemble(); least = lt[:]; lt0 = since(lt)
     goal = lt[:1]
     for a, b, need in parts:
         c1 = goals([la["z"] for la in layers[a:b]], [min(q, max_s) for q in lt0[a:b]], slope, level) if need else lt0[a:b]
         goal += [p + max(0.0, q - r) for p, q, r in zip(lt[a:b], c1, lt0[a:b])]
+    if tr:
+        goal = [a + b for a, b in zip(lt, shares(zs, tr, lt, on, slope, level, max_s, opt["pause"]))]
     for step in range(6):
-        if progress:
-            progress((step + 1) / 7)
+        say(0.45 + step * 0.09, "fitting the tower to the layer times")
         for i in range(1, n):
-            if goal[i] - least[i] < .05 or i >= max(high, top + 1):
+            if goal[i] - least[i] < .05 or i >= max(high, top + 1) or (top < 0 and i == n - 1):
+                continue
+            if on and i not in on:
+                pause[i] = max(0.0, pause[i] + goal[i] - lt[i])
                 continue
             if i <= top and not layers[i]["walls"]:
                 pause[i] = max(0.0, pause[i] + goal[i] - lt[i]) if opt["pause"] else 0.0
@@ -855,15 +1027,18 @@ def build(text, es, opt=None, progress=None):
             v[i] = max(v_min, min(v_top[i], v[i] * max(tw[i] - (pause[i] if i <= top else 0.0), .1) / want)) if want > 0 else v_top[i]
             pause[i] = max(0.0, want - slowest) if opt["pause"] and v[i] <= v_min + 1e-6 else 0.0
         new, t, lt, tw = assemble()
-        if max(abs(a - b) for a, b in zip(lt[1:], goal[1:])) < .1:
+        if max(abs(a - b) for a, b in zip(lt[1:n - 1], goal[1:])) < .1:
             break
-    new = es._retime(text, new, t_old, t, True)
+    say(0.98, "writing the G-code"); new = es._retime(text, new, t_old, t, True)
     kind = f"own tower ({sh['kind']}, {sh['w']:g} x {sh['d']:.3g} mm)" if top < 0 else f"the slicer's tower to z {layers[top]['z']:g}" + (", continued above" if top < n - 1 else "")
     new = new.replace("\n", f"\n{STAMP}: slope {slope:g} %/mm, level {level:g} mm, max {max_s:g} s, {kind} at {c[0]:g},{c[1]:g}\n", 1)
 
     def jump(s):
+        if tr:
+            t = [[min(q, max_s) for _, b, q in rounds(k, s) if b < high] for k in tr.values()]
+            return max([abs(a - b) for q in t for a, b in zip(q, q[1:])] or [0.0])
         s = [min(q, max_s) for q in since(s)]
-        return max([abs(s[i] - s[i + 1]) for a, b, need in parts if need for i in range(a, b - 1)] or [0.0])
+        return max([abs(s[i] - s[i + 1]) for a, b, need in parts if need for i in range(a, min(b, n if top >= 0 else n - 1) - 1)] or [0.0])
 
     res = {"center": c, "goal": goal, "least": least, "layers": lt, "speed": v, "pause": pause, "top": top,
            "z": [la["z"] for la in layers], "length": length,
@@ -872,6 +1047,8 @@ def build(text, es, opt=None, progress=None):
     edge = f"not smoothed across the edges of the shape at z {', '.join(f'{q:g}' for q in res['breaks'])}; " if edges else ""
     if any(b - a > 1 and not q for a, b, q in parts) or not all(whole[1:n - 1]) or high < n:
         edge += f"smoothed only where a wall would show it: z {', '.join(f'{a:g}-{b:g}' for a, b in res['smoothed'])}; tower up to z {res['high']:g}; "
+    if tr:
+        edge = f"parts with different layer heights: the time of each of the {len(tr)} smoothed on its own; tower up to z {res['high']:g}; "
     if any(hold):
         edge += f"each filament's own time smoothed too: waits at the start of {sum(map(bool, hold))} layers, longest {max(hold):.0f} s; "
     res["text"] = (f"{kind}; biggest jump between layers {res['jump'][0]:.1f} -> {res['jump'][1]:.1f} s (over {max_s:g} s not counted); {edge}"
