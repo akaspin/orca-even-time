@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Even Speed: analysis and equalization of the wall speed in sliced G-code.
+"""Even Speed: analysis and equalization of the wall and top surface speed in sliced G-code.
 
 Walls band for two reasons (docs/rules.md): the motion planner cannot reach the set feedrate
 on short segments (a saw in Actual Speed), and the cooling slowdown changes the speed with
@@ -52,12 +52,17 @@ DQDT_MAX = 300.0           # mm3/s2: outer wall flow change (acceleration x line
 RAMP_MAX = 20.0            # % of the outer wall length spent speeding up or slowing down
 COOL_SHARE = 0.25          # the cooling slowdown sets the wall speed only when its layers hold this share of the wall
 LAYER_MARGIN = 1.3         # layer time kept this far above slow_down_layer_time (the slicer's estimate runs short)
+LAYER_SHARE = 1.0          # %: layers shorter than that do not steer the pick while they hold no more of the outer wall
 SPEED_MIN = 20.0
 FEATURE_SPEED = {"sparse infill": "sparse_infill_speed", "internal solid infill": "internal_solid_infill_speed",
                  "top surface": "top_surface_speed", "bottom surface": "internal_solid_infill_speed",
                  "gap infill": "gap_infill_speed", "bridge": "bridge_speed",
                  "floating vertical shell": "inner_wall_speed"}
 JOINT_TOP = 300.0          # the highest wall speed the joint pick tries
+TOP_LINE = 10.0            # mm: only top surface lines this long set the pick; a narrow rim shows no stripe and would
+                           # pull the speed down to 20 mm/s (SpoolShield: +7 min of 120)
+FIRST_MIN = 30.0           # mm/s: the first layer is not made slower than this for evenness
+TOP_SAMPLE = 20000         # top surface pieces the pick re-plans at most (every n-th line of a larger surface)
 GROUPS = ("speed", "accel", "cooling")
 
 
@@ -73,6 +78,8 @@ class Tune:
     max_time_increase: float = math.inf  # share of the print time the change may add; inf = no limit
     apply: tuple = GROUPS              # which settings to change: wall speed, accelerations, cooling
     cooling: str = "orca"              # cooling slowdown: "orca" (as the slicer) or "hidden_first"
+    top: bool = True                   # the top surfaces too: speed and acceleration, as far as `apply` allows
+    first: bool = True                 # the first layer too: its own speeds lowered, never its acceleration
 
     @classmethod
     def from_config(cls, c: dict) -> "Tune":
@@ -91,7 +98,8 @@ class Tune:
                    dq_max=f("max_flow_change", d.dq_max, 1.0),
                    max_time_increase=(math.inf if c.get("max_time_increase") in (None, "", "auto")
                                       else f("max_time_increase", math.inf, 0.0) / 100.0),
-                   apply=apply, cooling="hidden_first" if c.get("cooling") == "hidden_first" else "orca")
+                   apply=apply, cooling="hidden_first" if c.get("cooling") == "hidden_first" else "orca",
+                   top=c.get("apply_top", True) is not False, first=c.get("apply_first", True) is not False)
 
 
 def _group_of(key: str) -> str:
@@ -113,6 +121,8 @@ SRC_OVERHANG = "docs/rules.md#overhang-speeds: the slicer uses the overhang spee
 OVERHANG_KEYS = ("overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed",
                  "overhang_4_4_speed", "overhang_totally_speed")
 SRC_JOINT = "docs/rules.md#speed-and-acceleration-together: the fastest wall speed and outer wall acceleration that keep the wall even, the flow change and the layer time in bounds"
+SRC_TOP = "docs/rules.md#top-surfaces: the lines next to a hole are shorter and never reach the set speed: a stripe as wide as the hole"
+SRC_FIRST = "docs/rules.md#first-layer: its own speeds, lowered until the speed along its lines is even; the acceleration stays"
 SRC_ACCEL_SLICE = "docs/rules.md#acceleration-from-the-slice: no more outer wall acceleration than the wall speed needs"
 
 
@@ -270,17 +280,51 @@ def _klass(feature: str):
     return CLASSES.get(feature.strip().lower())
 
 
-def _groups(segs):
-    """Wall segments per (class, tool), the first wall layer left out: it is slow on purpose
-    (and a purge line before the part can sit on an earlier layer index)."""
-    first = min((s.layer for s in segs if s.e > 0 and _klass(s.feature)), default=None)
+def _beds(segs) -> set:
+    """The first layers: the first one with walls (a purge line before the part can sit on an earlier layer
+    index) and, with the parts printed one after another, the first one of every part."""
+    walls = [s for s in segs if s.e > 0 and _klass(s.feature)]
+    first = min(walls, key=lambda s: s.layer, default=None)
+    return {s.layer for s in walls if s.layer == first.layer or s.z <= first.z + 1e-3} if first else set()
+
+
+def _own_paced(segs, cfg, layer_times) -> tuple[set, set]:
+    """Layers that say nothing about the speed of the process: (layers, {(tool, layer)}). The first layers,
+    the slow_down_layers after them, where the speed climbs, and layers a height range of the part sets a
+    slower wall speed for. The change leaves all of them at their own speed or lowers it."""
+    beds = _beds(segs)
+    n = int(_num(cfg, "slow_down_layers") or 0)
+    ramp = {b + i for b in beds for i in range(max(1, n))}
+    rows: dict = {}
+    sect: dict = {}
+    for s in segs:
+        if s.e > 0 and s.layer not in ramp and _klass(s.feature) == "outer":
+            by, b = rows.setdefault(s.tool, {}).setdefault(s.layer, ({}, [s.x, s.y, s.x, s.y]))
+            by[s.v_target] = by.get(s.v_target, 0.0) + s.length
+            b[0], b[1], b[2], b[3] = min(b[0], s.x), min(b[1], s.y), max(b[2], s.x), max(b[3], s.y)
+            sect.setdefault(s.tool, []).append(s)
+    own = set()
+    for t, r in rows.items():
+        c = for_nozzle(cfg, _ext(cfg, t))
+        normal = gs.speed_of(c, "outer wall", (_mm3_per_mm(sect[t]) or 0) / (_num(c, "filament_flow_ratio", t, 1.0) or 1.0) or None, t)
+        if normal:
+            z = gs.zones(r, normal, _num(c, "slow_down_min_speed", t) or 0.0, gs.wall_cooled(c, layer_times, t, COOL_BAND))
+            own |= {(t, la) for la, v in z.items() if v < normal}
+    return ramp, own
+
+
+def _groups(segs, skip=None):
+    """Wall segments per (class, tool) without the layers of skip (_own_paced), by default without the
+    first layers: they are slow on purpose. A part with no other layer keeps all but the first layers."""
+    beds = _beds(segs)
+    layers, own = skip or (beds, set())
     g: dict = {}
     for s in segs:
-        if s.e > 0 and s.layer != first:
+        if s.e > 0 and s.layer not in layers and (s.tool, s.layer) not in own:
             k = _klass(s.feature)
             if k:
                 g.setdefault((k, s.tool), []).append(s)
-    return g
+    return g if g or not skip else _groups(segs)
 
 
 def _layer_ref(segs) -> dict:
@@ -415,7 +459,8 @@ def analyze(gcode: str, cfg: dict | None = None, kin: dict | None = None,
     cfg = cfg if cfg is not None else parse_config(gcode)
     kin = kin if kin is not None else gk.compute_kinematics(gcode, cfg)
     segs = kin["segments"]
-    groups = _groups(segs)
+    skip = _own_paced(segs, cfg, kin["layer_times"])
+    groups = _groups(segs, skip)
     if tool is not None:
         groups = {kt: ss for kt, ss in groups.items() if kt[1] == tool}
     edited = "; even_speed:" in gcode[:20000]
@@ -482,6 +527,12 @@ def analyze(gcode: str, cfg: dict | None = None, kin: dict | None = None,
         out["accel"] = _accel_for([s for (k, t), ss in groups.items() if k == "outer"
                                     for s in _steady(ss, paces[f"{k}/T{t}"])], v, cfg,
                                    out["total_time_s"] * 0.02, note)
+    if preset_rules and not edited and tune.top and "speed" in tune.apply:
+        top = _top_for(segs, cfg, tune, _abs_like(out["filaments"]), tool, note, skip)
+        if top:
+            out["top"] = top
+    if preset_rules and not edited and tune.first and "speed" in tune.apply:
+        out["first"] = _first_for(segs, cfg, tune, tool, note)
     lt = sorted(kin["layer_times"].values())
     out["layer_time"] = {"min": round(lt[0], 1) if lt else 0, "median": round(lt[len(lt) // 2], 1) if lt else 0}
     return out
@@ -553,15 +604,21 @@ def _joint(groups, gs, paces, kin, cfg, limits, dq_max, tune=None, tgt=None, not
             gk.plan(r, cfg)
         for old, n in rest:
             lts[old.layer] += n.seg_time - old.seg_time
-    # as fast as the flow headroom allows, the wall speed may go above the current one
     tune = tune or Tune(dq_max=dq_max)
+    tops: dict = {}
+    if tune.top and "speed" in tune.apply:
+        now = {id(old): n for old, n in rest}
+        for x in kin["segments"]:
+            if x.layer in wall and x.e > 0 and x.feature.strip().lower() == "top surface":
+                tops[x.layer] = tops.get(x.layer, 0.0) + now.get(id(x), x).seg_time
+    # as fast as the flow headroom allows, the wall speed may go above the current one
     v_top = min([tune.speed_max] + [FLOW_HEADROOM * g["max_vol"] / g["mm3_per_mm"]
                                     for g in gs.values() if g["max_vol"] and g["mm3_per_mm"]])
     floor = LAYER_MARGIN * (tgt if tgt else min(5.0, _num(cfg, "slow_down_layer_time") or 5.0))
     acc = None
     if "accel" not in tune.apply:     # the acceleration stays as it is: pick the speed at it
         acc = _num(cfg, "outer_wall_acceleration") or _num(cfg, "default_acceleration") or None
-    j = _joint_for(outer, inner, lts, cfg, v_top, dq_max, floor, tune.cv_goal, tune.speed_min, acc, note)
+    j = _joint_for(outer, inner, lts, cfg, v_top, dq_max, floor, tune.cv_goal, tune.speed_min, acc, note, tops)
     if not j:
         return None
     base = sum(s.seg_time for s in outer + inner)
@@ -690,6 +747,17 @@ def recommend(a: dict, cfg: dict, tune: Tune | None = None) -> list[dict]:
                 f"at {acc['speed']:g} mm/s the outer wall is as even at {acc['suggest']:g} mm/s2 "
                 f"(speed spread {acc['cv_at']:g}% vs {acc['cv']:g}%), time +{acc['dt_s'] / 60:.1f} min; "
                 f"lower acceleration = smaller flow jumps in the nozzle", SRC_ACCEL_SLICE)
+    top = a.get("top")
+    if top:
+        why = (f"top surfaces: at {top['set']:g} mm/s the lines next to holes and edges never get there, speed "
+               f"spread {top['cv_set']:g}%; at {top['speed']:g} mm/s and {top['accel']:g} mm/s2 ~{top['cv']:g}%")
+        add("top_surface_speed", "process", _num(cfg, "top_surface_speed"), top["speed"], why, SRC_TOP)
+        add("top_surface_acceleration", "process", _num(cfg, "top_surface_acceleration"), top["accel"], why, SRC_TOP)
+    for key, f in (a.get("first") or {}).items():
+        what = "surface: at" if "infill" in key else "walls: at"
+        add(key, "process", _num(cfg, key), f["speed"],
+            f"first layer {what} {f['set']:g} mm/s and its {f['accel']:g} mm/s2 the speed spread along the lines is "
+            f"{f['cv_set']:g}%; at {f['speed']:g} mm/s ~{f['cv']:g}%", SRC_FIRST)
     return [r for r in recs if _group_of(r["key"]) in tune.apply]
 
 
@@ -741,13 +809,16 @@ def _unslow(segs, unslowed, pace=None):
 
 
 def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_goal=CV_GOAL,
-               v_min=SPEED_MIN, accel=None, note=_quiet):
+               v_min=SPEED_MIN, accel=None, note=_quiet, tops=None):
     """Wall speed and outer wall acceleration together (ABS/ASA). Acceleration: the highest one
     at which the outer wall flow changes no faster than dq_max (acceleration x line section),
     steps of 500. Speed: the highest one, steps of 5, at which, at that acceleration, the outer
     wall stays even (speed spread within CV_GOAL or 1 point above what the geometry gives at the
     lowest speed), spends at most RAMP_MAX % of its length speeding up and slowing down, and no
-    layer gets shorter than layer_floor seconds that was not already shorter at the lowest speed.
+    layer gets shorter than layer_floor seconds that was not already shorter at the lowest speed, but
+    for a few (LAYER_SHARE): the cooling slowdown takes care of those.
+    tops: {layer: seconds of its top surfaces}, left out of that "already shorter": else a slower top
+    surface makes a tiny layer count, and it alone holds the walls of the whole part down (45 -> 35).
     outer / inner: wall segments without the cooling slowdown (_unslow). The planner is re-run on
     the wall runs alone: an estimate, checked against real slices (docs/rules.md)."""
     xs = _mm3_per_mm(outer)
@@ -789,12 +860,19 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
     lo = sim(v_min)
     cv_goal = max(cv_goal, lo["cv"] + 1.0)
     rest = {la: layer_times.get(la, 0.0) - t for la, t in wall_base.items()}
-    short0 = {la for la, t in lo["lt"].items() if rest[la] + t < layer_floor}
+    short0 = {la for la, t in lo["lt"].items() if rest[la] - (tops or {}).get(la, 0.0) + t < layer_floor}
+
+    # one layer at the tip of a post (0.02 % of the wall) held a plate of 20 parts at 25 mm/s: 11 h -> 18.5 h
+    wall_len: dict = {}
+    for s in outer:
+        wall_len[s.layer] = wall_len.get(s.layer, 0.0) + s.length
+    few = LAYER_SHARE / 100 * sum(wall_len.values())
 
     def ok(v):
         m = sim(v)
         return (m["cv"] <= cv_goal and m["ramp"] <= RAMP_MAX
-                and not any(rest[la] + t < layer_floor for la, t in m["lt"].items() if la not in short0))
+                and sum(wall_len.get(la, 0.0) for la, t in m["lt"].items()
+                        if la not in short0 and rest[la] + t < layer_floor) <= few)
 
     cands = [v_min + 5 * k for k in range(int((v_top - v_min) // 5) + 1)]
     i, j, best = 0, len(cands) - 1, v_min
@@ -844,6 +922,124 @@ def _accel_for(segs, v, cfg, budget_s, note=_quiet):
             lo = mid + 1
     if best and best[0] <= cur - 2 * ACCEL_STEP:
         out.update(suggest=best[0], cv_at=round(best[1], 1), dt_s=round(best[2], 1))
+    return out
+
+
+def _run_moments(segs):
+    """(length, integral of v, integral of v^2, length spent speeding up or slowing down) along planned
+    segments: the speed at every point of the line, not the peak of the piece. A 60 mm line peaks at
+    the set speed and still runs a third of its length below it."""
+    n = i1 = i2 = ramp = 0.0
+    for s in segs:
+        a, vp = s.accel, s.v_peak
+        d = 0.0
+        for v in (s.v_enter, s.v_exit):
+            d += (vp ** 2 - v ** 2) / (2 * a)
+            i1 += (vp ** 3 - v ** 3) / (3 * a)
+            i2 += (vp ** 4 - v ** 4) / (4 * a)
+        flat = max(0.0, s.length - d)
+        i1 += vp * flat
+        i2 += vp * vp * flat
+        n += s.length
+        ramp += min(d, s.length)
+    return n, i1, i2, ramp
+
+
+def _top_accel(xs, cfg, tune):
+    """ABS/ASA: the acceleration of the flow change limit for the top surfaces; None: stays as set."""
+    if "accel" not in tune.apply or _num(cfg, "top_surface_acceleration") is None:
+        return None
+    a_top = min(_num(cfg, "machine_max_acceleration_extruding") or 10000.0, 10000.0)
+    return max(ACCEL_MIN, min(a_top, math.floor(tune.dq_max / xs / ACCEL_STEP) * ACCEL_STEP))
+
+
+def _flat_for(ss, v_set, acc, floor, line, cfg, tune, t, note, what):
+    """The highest speed (steps of 5, never above the set one, nor below floor) at which the speed
+    along their lines is even: spread by length within cv_goal (or 1 point above what the geometry
+    gives at the lowest speed), at most RAMP_MAX % of the length speeding up or slowing down. The
+    lines next to a hole are shorter, so at a speed the lines hardly reach they run slower than
+    their neighbours: a stripe across the part as wide as the hole. acc: the acceleration of the lines,
+    None: as sliced. None: no line of `line` mm."""
+    xs = _mm3_per_mm(ss)
+    if not xs:
+        return None
+    cur = _wquant([(s.accel, s.length) for s in ss], 0.5)
+    acc = acc or cur
+    mv = _num(cfg, "filament_max_volumetric_speed", t)
+    v_cap = min(v_set, mv / (xs / (_num(cfg, "filament_flow_ratio", t, 1.0) or 1.0))) if mv else v_set
+    runs = [r for r in _runs(ss) if any(s.length >= line for s in r)]
+    if not runs:
+        return None
+    n = sum(map(len, runs))
+    if n > TOP_SAMPLE:
+        runs = runs[::n // TOP_SAMPLE + 1]
+    jerk = gk.jerk_of(cfg)
+    memo: dict = {}
+
+    def sim(v, a=acc):
+        if (v, a) not in memo:
+            note(f"{what} {v:g} mm/s")
+            tot = [0.0] * 4
+            for r in runs:
+                c = [_seg(s, v_target=v, accel=a) for s in r]
+                gk.plan(c, cfg, jerk)
+                tot = [x + y for x, y in zip(tot, _run_moments(x for x in c if x.length >= line))]
+            n, i1, i2, ramp = tot
+            m = i1 / n
+            memo[v, a] = (math.sqrt(max(0.0, i2 / n - m * m)) / m * 100 if m else 0.0, ramp / n * 100)
+        return memo[v, a]
+
+    goal = max(tune.cv_goal, sim(min(floor, v_cap))[0] + 1.0)
+
+    def ok(v):
+        cv, ramp = sim(v)
+        return cv <= goal and ramp <= RAMP_MAX
+
+    best = v_set
+    if not ok(v_cap):
+        cands = [floor + 5 * k for k in range(int(max(0.0, v_cap - floor) // 5) + 1)]
+        i, j, best = 0, len(cands) - 1, min(floor, v_set)
+        while i <= j:
+            mid = (i + j) // 2
+            if ok(cands[mid]):
+                best, i = cands[mid], mid + 1
+            else:
+                j = mid - 1
+    cv, ramp = sim(min(best, v_cap))
+    return {"set": v_set, "speed": best, "accel": acc, "cv_set": round(sim(v_cap, cur)[0], 1), "cv": round(cv, 1),
+            "ramp": round(ramp, 1), "mm3_per_mm": round(xs, 4), "length_mm": round(sum(s.length for s in ss), 1)}
+
+
+def _top_for(segs, cfg, tune, abs_like, tool=None, note=_quiet, skip=None):
+    """The top surfaces (_flat_for), without the layers that have speeds of their own. ABS/ASA: at the
+    acceleration of the flow change limit (dq_max), as the outer wall; others: at the current one.
+    None: no top surface with lines of TOP_LINE mm."""
+    layers, own = skip or (_beds(segs), set())
+    ss = [s for s in segs if s.e > 0 and s.layer not in layers and s.feature.strip().lower() == "top surface"
+          and s.accel > 0 and (tool is None or s.tool == tool) and (s.tool, s.layer) not in own]
+    v_set = _num(cfg, "top_surface_speed")
+    xs = _mm3_per_mm(ss) if ss and v_set else None
+    if not xs:
+        return None
+    return _flat_for(ss, v_set, _top_accel(xs, cfg, tune) if abs_like else None, SPEED_MIN, TOP_LINE, cfg, tune,
+                     ss[0].tool if tool is None else tool, note, "top surfaces")
+
+
+def _first_for(segs, cfg, tune, tool=None, note=_quiet):
+    """The first layers: {key: pick} for the speed of their surfaces (initial_layer_infill_speed, lines of
+    TOP_LINE mm) and of their walls (initial_layer_speed), only ever lower and at the slow acceleration they
+    have for the bed's sake: at 500 mm/s2 a line needs 11 mm to reach 105 mm/s."""
+    beds, out = _beds(segs), {}
+    for key, line, what, mine in (("initial_layer_infill_speed", TOP_LINE, "first layer surface", ("bottom surface",)),
+                                  ("initial_layer_speed", 0.0, "first layer walls", tuple(CLASSES))):
+        ss = [s for s in segs if s.e > 0 and s.layer in beds and s.feature.strip().lower() in mine
+              and s.accel > 0 and (tool is None or s.tool == tool)]
+        v_set = _num(cfg, key)
+        if not ss or not v_set or v_set <= FIRST_MIN:
+            continue
+        r = _flat_for(ss, v_set, None, FIRST_MIN, line, cfg, tune, ss[0].tool if tool is None else tool, note, what)
+        if r:
+            out[key] = r
     return out
 
 
@@ -1172,6 +1368,39 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
         return fit
 
     t_out = seconds(out, cur, kin_out) if limit < math.inf else 0.0
+    if t_out > limit and any(k.startswith("initial_layer_") for k in vals):      # the first layer goes first
+        rest = {k: v for k, v in vals.items() if not k.startswith("initial_layer_")}
+        if not rest:
+            return {"time_limit": {"applied": False, "over_s": round(t_out - t_ref, 1)}}
+        vals = rest
+        out, rep, cur, kin_out = run(vals)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        t_out = seconds(out, cur, kin_out)
+    if t_out > limit and "top_surface_speed" in vals:
+        # the walls come first: faster top surfaces until it fits, else they stay as sliced
+        v_top, keep = _num(vals, "top_surface_speed"), {k: v for k, v in vals.items() if not k.startswith("top_surface_")}
+        o0, r0, c0 = rewrite(keep, top + 0.05) if keep else (gcode, {}, cfg)
+        fit = None
+        if seconds(o0, c0) <= limit:
+            cands = [v_top + 5 * k for k in range(1, int((_num(base, "top_surface_speed") - v_top) // 5) + 1)]
+            lo, hi = 0, len(cands) - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                v = dict(vals, top_surface_speed=f"{cands[mid]:g}")
+                r = rewrite(v, top + 0.05)
+                if seconds(r[0], r[2]) <= limit:
+                    fit, hi = (v, r), mid - 1
+                else:
+                    lo = mid + 1
+        if not fit and not keep:
+            return {"time_limit": {"applied": False, "over_s": round(t_out - t_ref, 1)}}
+        vals, (out, rep, cur) = fit or (keep, (o0, r0, c0))
+        if fit:
+            why = f"; raised from {v_top:g} to keep the extra print time within {tune.max_time_increase * 100:g}%"
+            rows["top_surface_speed"] = dict(rows["top_surface_speed"], why=rows["top_surface_speed"]["why"] + why)
+        kin_out = gk.compute_kinematics(out, cur)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        t_out = seconds(out, cur, kin_out)
     if t_out > limit:
         over_s = t_out - t_ref
         fit = faster(vals)

@@ -52,7 +52,7 @@ If another plugin runs after it, slicing stops with an error.
   short of time, the purging stays as it is, and above the last filament change the tower goes on up.
 - No prime tower: the plugin builds one, printed at the end of a layer. Its shape, width and place come from
   OrcaSlicer's Prime Tower settings (Multimaterial), even with the prime tower switched off; if that place is taken, it
-  stands beside the part. It has one wall and the sparse filling OrcaSlicer uses, only the first layer is solid. It is
+  stands beside the parts, and on a full plate in the nearest free spot between them. It has one wall and the sparse filling OrcaSlicer uses, only the first layer is solid. It is
   no thing of beauty: it prints slower where a layer is short of time.
 - The tower ends with the last wall that needs it.
 - Where the slowest tower is not enough, the printer waits above it.
@@ -65,6 +65,8 @@ If another plugin runs after it, slicing stops with an error.
 
 - A lattice whose outline jumps every few layers would not show a line.
 - A part whose layer time only drifts slowly has none.
+- The first layer and the layers of "Number of slow layers" are slow for the sake of the bed: the times above are not
+  fitted to them.
 - A spiral vase is one line without an end, there is no place for a tower layer in it.
 
 If no wall needs it, there is no tower at all.
@@ -91,7 +93,7 @@ Nothing needs to be set. To change it: File -> Plugins -> Even Time -> Config.
 
 - It costs time and some filament: a 44 mm frame with a pyramid beside it went from 50 to 75 minutes.
 - By object printing with more than one object, a prime tower with No sparse layers, and a plate without
-  room for the tower stop the slicing with an error.
+  room for the tower stop the slicing with an error; it says how big a free spot the tower needs.
 - Bambu Lab printers only, with relative extrusion.
 - Parts with different layer heights on one plate take turns, so the time between two layers of every part is smoothed
   on its own. That can double the print time of a small plate. Label objects has to be on, or no tower is built.

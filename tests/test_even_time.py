@@ -338,3 +338,40 @@ def test_parts_that_take_turns_get_each_its_own_even_time():
     on = lt_.rungs(z); add = lt_.shares(z, tr, lt, on, 3.0, 0.0, 60.0, True); now = [a + b for a, b in zip(lt, add)]
     assert min(add) >= 0 and jump(now, "small") < 1 and jump(now, "big") < 1
     assert min(on.values()) >= .08 - 1e-6 and max(on.values()) <= .28 + 1e-6 and sum(on.values()) == pytest.approx(z[max(on)])
+
+
+def test_layers_slowed_for_the_bed_are_no_yardstick():
+    """slow_down_layers: the slicer climbs to full speed over them; the parts' times count from the layer after."""
+    layers = [{"objs": {"a": i}} for i in range(8)]; cum = [float(i) for i in range(9)]
+    assert [i for i, _ in lt.tracks(layers, cum, range(8), [])["a"]] == list(range(1, 8))
+    assert [i for i, _ in lt.tracks(layers, cum, range(8), [], 4)["a"]] == [4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("free, want", [((150, 200), (150, 200)), (None, None)])
+def test_the_tower_finds_a_spot_between_the_parts(free, want):
+    """A plate full of parts: their common box fills it, a hole between them does not show in it."""
+    cfg = {"printable_area": "0x0,350x0,350x320,0x320"}; lines = ["; CHANGE_LAYER"]
+    for y in range(10, 312, 4):
+        for x in range(10, 340, 10):
+            if not free or abs(x + 5 - free[0]) > 25 or abs(y - free[1]) > 25:
+                lines += [f"G1 X{x} Y{y}", f"G1 X{x + 8} Y{y} E.3"]
+    place = lambda: lt.place([10, 10, 338, 310], cfg, 10, 10, 6, None, lines)
+    if want:
+        c = place(); assert math.dist(c, want) < 20
+        assert not [q for q in lt.taken(lines) if abs(q[0] * lt.SPOT + 1 - c[0]) < 14 and abs(q[1] * lt.SPOT + 1 - c[1]) < 14]
+    else:
+        with pytest.raises(lt.Unsuited, match="32 x 32 mm"):
+            place()
+
+
+def test_an_arc_takes_the_plate_it_bulges_over():
+    got = lt.taken(["; CHANGE_LAYER", "G1 X100 Y100", "G2 X120 Y100 I10 J0 E1"])
+    assert (int(110 // lt.SPOT), int(109 // lt.SPOT)) in got and (int(150 // lt.SPOT), 50) not in got
+
+
+def test_a_part_once_begun_is_brought_all_the_way():
+    """Two visits of 60 s with one of 40 between: it came up to 58.3, just below what counts as steep, and stayed there."""
+    z = [.2 * (i + 1) for i in range(40)]; t = [60.0] * 40; t[20] = 40.0
+    tr = {"a": [(i, 0.0) for i in range(40)]}; on = {i: .2 for i in range(40)}
+    add = lt.shares(z, tr, t, on, 3.0, 0.0, 60.0, True); now = [a + b for a, b in zip(t, add)]
+    assert min(now[:39]) > 59.3

@@ -75,14 +75,85 @@ def _pct(cfg, key):
     return isinstance(v, str) and v.strip().endswith("%")
 
 
-def speed_of(cfg, feature, xs=None, tool=0):
+def first_layer_key(feature):
+    """GCode.cpp _extrude on_first_layer: infill and surfaces have a speed of their own there."""
+    return "initial_layer_infill_speed" if "infill" in feature or "surface" in feature or "bridge" in feature else "initial_layer_speed"
+
+
+def ranks(lines):
+    """{layer: how many layers above the bed it is}: 0 for the first layer of the print and, part by part
+    (by object), of every part. From the Z_HEIGHT marks; without them layer 1 is the only first one."""
+    z, la = {}, 0
+    for ln in lines:
+        if ln.startswith("; CHANGE_LAYER"):
+            la += 1
+        elif ln.startswith("; Z_HEIGHT:") and la and la not in z:
+            z[la] = float(ln.split(":", 1)[1])
+    out, k = {}, -1
+    bed = min(z.values(), default=0.0) + 1e-3
+    for i in range(1, la + 1):
+        k = 0 if i == 1 or z.get(i, 1e9) <= bed else k + 1
+        out[i] = k
+    return out
+
+
+def ramped(cfg, feature, v, rank):
+    """The feature speed v on a layer `rank` layers above the bed: the first layer's own speed, then for
+    slow_down_layers layers a straight line up to v (GCode.cpp _extrude)."""
+    if rank is None or not feature:
+        return v
+    v1 = _num(cfg, first_layer_key(feature))
+    n = _num(cfg, "slow_down_layers") or 0
+    if not v1 or rank and (rank >= n or v1 >= v):
+        return v
+    return v1 + (v - v1) * rank / n if rank else v1
+
+
+def zones(rows, normal, vmin=0.0, short=()):
+    """Layers whose outer wall has a set speed of its own (a height range of the part): {layer: mm/s}.
+    rows: {layer: (length by feedrate in mm/s, (x0, y0, x1, y1))}, normal: the wall speed of the process.
+    Such a layer runs most of its outer wall at one whole speed, the same on three layers in a row or more; the
+    cooling slowdown gives no whole and no equal speeds. A wall that leans out all around is slowed for the overhang
+    to a whole and equal speed too, but its outline grows from layer to layer. short: layers the cooling slowdown
+    may have changed the outer wall of: no evidence, own only between two layers of the same own speed."""
+    own = {}
+    for la, (by, box) in rows.items():
+        v, n = max(by.items(), key=lambda q: q[1])
+        if la not in short and n >= .6 * sum(by.values()) and abs(v - round(v)) < 1e-3 and abs(v - normal) > .02 * normal and v > vmin + 1:
+            own[la] = (round(v), box)
+    out = {}
+    for la, (v, box) in own.items():
+        run = [i for i in range(la - 2, la + 3) if own.get(i, (0,))[0] == v]
+        if not any(set(range(i, i + 3)) <= set(run) for i in (la - 2, la - 1, la)):
+            continue
+        prev = rows.get(la - 1)
+        if prev and max(prev[1][0] - box[0], prev[1][1] - box[1], box[2] - prev[1][2], box[3] - prev[1][3]) > .04 and v < normal:
+            continue
+        out[la] = float(v)
+    sure = sorted(out)
+    for a, b in zip(sure, sure[1:]):
+        if b - a > 1 and out[a] == out[b] and all(i in short for i in range(a + 1, b)):
+            out.update({i: out[a] for i in range(a + 1, b)})
+    return out
+
+
+def wall_cooled(cfg, layer_times, tool, band=1.03):
+    """Layers whose outer wall the cooling slowdown may have slowed: shorter than band x slow_down_layer_time."""
+    if not _cooling_on(cfg, tool) or _num(cfg, "dont_slow_down_outer_wall", tool):
+        return set()
+    return {la for la, t in layer_times.items() if t <= band * _num(cfg, "slow_down_layer_time", tool)}
+
+
+def speed_of(cfg, feature, xs=None, tool=0, rank=None):
     """mm/s the slicer sets for a path of `feature` (None: unknown feature): the feature speed,
-    a percentage of the inner wall speed where it is one (internal bridge), capped by the
-    filament's max volumetric speed for a line of xs mm3/mm."""
+    a percentage of the inner wall speed where it is one (internal bridge), on the layers next to the bed
+    as `ramped` has it, capped by the filament's max volumetric speed for a line of xs mm3/mm."""
     key = SPEED_KEY.get(feature)
+    if rank == 0 and (key or feature == "brim") and _num(cfg, first_layer_key(feature)):
+        key = first_layer_key(feature)
     if not key:
         return None
-    if feature == "overhang wall" and "overhang_totally_speed" in cfg:        # Bambu Studio
+    if feature == "overhang wall" and rank != 0 and "overhang_totally_speed" in cfg:        # Bambu Studio
         key = "overhang_totally_speed"
     v = _num(cfg, key)
     if v is None:
@@ -92,6 +163,7 @@ def speed_of(cfg, feature, xs=None, tool=0):
         v = base * v / 100.0
     if feature == "overhang wall" and not v:
         v = _num(cfg, "outer_wall_speed")
+    v = ramped(cfg, feature, v, rank)
     mv = _num(cfg, "filament_max_volumetric_speed", tool)
     if xs and mv:
         v = min(v, mv / xs)
@@ -147,22 +219,25 @@ def overhang_speed(v_old, ref_old, ref_new, old, new, tool=0):
     return min(float(round(v)), ref_new)
 
 
-def _new_feed(f, feature, xs, tool, old, new):
+def _new_feed(f, feature, xs, tool, old, new, rank=None, own=None):
     """The feedrate a line set (before the cooling slowdown) to f under `old` gets under `new`:
     a line at its feature's speed goes to the new one; a wall piece slowed for an overhang
     follows the overhang curve (Orca rounds its speed to whole mm/s, the cooling cap is not);
     other slower pieces keep theirs, never above the new speed. A wall over air (bridge speed)
-    is only held to the speed of the walls."""
-    so, sn = speed_of(old, feature, xs, tool), speed_of(new, feature, xs, tool)
+    is only held to the speed of the walls. rank: layers above the bed (ramped). own: the speed a height
+    range of the part sets for its walls: it stays, never above the new one."""
+    so, sn = speed_of(old, feature, xs, tool, rank), speed_of(new, feature, xs, tool, rank)
+    if own and so and sn and feature in ("outer wall", "inner wall") and (feature == "outer wall" or abs(f - 60.0 * own) <= 0.6):
+        so, sn = own, min(own, sn)
     if feature == "overhang wall":
         # its speed is the bridge speed, whatever the walls run at: never faster than they do
-        wall = speed_of(new, "outer wall", xs, tool)
+        wall = speed_of(new, "outer wall", xs, tool, rank)
         return min(f, 60.0 * wall) if wall else f
     if not so or not sn or abs(so - sn) < 1e-6:
         return f
     if abs(f - 60.0 * so) <= max(1.0, 0.01 * f):
         return 60.0 * sn
-    if feature in ("outer wall", "inner wall") and f < 60.0 * so and abs(f / 60.0 - round(f / 60.0)) < 1e-6:
+    if rank != 0 and feature in ("outer wall", "inner wall") and f < 60.0 * so and abs(f / 60.0 - round(f / 60.0)) < 1e-6:
         v = overhang_speed(f / 60.0, so, sn, old, new, tool)
         if v is not None:
             return 60.0 * v
@@ -180,8 +255,9 @@ def accel_of(cfg, feature, first_layer=False):
     v = _num(cfg, key) if key else None
     if v is None or v == 0:
         return default
-    if _pct(cfg, key):
-        return default * v / 100.0
+    if _pct(cfg, key):         # a bridge's share is that of the outer wall acceleration, the others' of the default one
+        base = (_num(cfg, "outer_wall_acceleration") or default) if key == "bridge_acceleration" else default
+        return base * v / 100.0
     return v
 
 
@@ -206,11 +282,11 @@ def _pwm(pct):
 class _Unit:
     """One feedrate: the line that sets it and the moves that run at it."""
     __slots__ = ("line", "f", "feature", "extrude", "wipe", "inline", "length", "e", "layer", "tool",
-                 "f_new", "xs", "bare")
+                 "f_new", "xs", "bare", "box")
 
     def __init__(self, line, f, feature, wipe, inline, layer, tool):
         self.line, self.f, self.feature, self.wipe, self.inline = line, f, feature, wipe, inline
-        self.layer, self.tool, self.bare = layer, tool, False
+        self.layer, self.tool, self.bare, self.box = layer, tool, False, None
         self.extrude, self.length, self.e, self.f_new, self.xs = False, 0.0, 0.0, f, None
 
     def time(self, f=None):
@@ -289,6 +365,8 @@ def parse(lines, area):
         cur.length += d
         if e > 0 and d > 0 and has_xyz and not cur.wipe and not cur.inline:
             cur.extrude = True
+            b = cur.box or (x, y, x, y)
+            cur.box = (min(b[0], x, nx), min(b[1], y, ny), max(b[2], x, nx), max(b[3], y, ny))
             cur.e += e
             if layer not in first:
                 first[layer] = len(units) - 1
@@ -374,20 +452,46 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
     by_layer: dict[int, list] = {}
     for u in units:
         by_layer.setdefault(u.layer, []).append(u)
+    rank = ranks(lines)
+    walls = {}
+    for u in units:
+        if u.extrude and u.feature == "outer wall" and rank.get(u.layer, 0) > 0 and u.box:
+            by, b = walls.setdefault((u.tool, u.layer), ({}, list(u.box)))
+            by[u.f / 60.0] = by.get(u.f / 60.0, 0.0) + u.length
+            b[0], b[1], b[2], b[3] = min(b[0], u.box[0]), min(b[1], u.box[1]), max(b[2], u.box[2]), max(b[3], u.box[3])
+    own, secs = {}, {la: _layer_time(us[us.index(units[first[la]]):], lambda u: u.f)
+                     for la, us in by_layer.items() if la > 0 and la in first}
+    n_ramp = _num(old, "slow_down_layers") or 0
+    for t in {t for t, _ in walls}:
+        xs = [u.xs for u in units if u.extrude and u.feature == "outer wall" and u.tool == t and u.xs]
+        normal = speed_of(old, "outer wall", sorted(xs)[len(xs) // 2] if xs else None, t)
+        if normal:
+            rows = {la: q for (k, la), q in walls.items() if k == t and rank[la] >= n_ramp}
+            own.update({(t, la): v for la, v in zones(rows, normal, _num(old, "slow_down_min_speed", t) or 0.0, wall_cooled(old, secs, t)).items()})
     mine = (lambda u: True) if tool is None else (lambda u: u.tool == tool)
     rep = {"layers": {}, "restored": 0, "slowed_before": 0, "slowed_after": 0}
     lives, stretched = {}, []
 
     # 1. undo the old slowdown: the slowed units share the layer's highest adjustable feedrate
     for la, us in sorted(by_layer.items()):
-        if la < 2 or la not in first:     # start G-code and the first layer: own speeds, never slowed here
+        if la < 1 or la not in first:     # start and end G-code
+            continue
+        if not rank[la]:                  # a first layer: its own speeds, only ever lowered; no cooling redone
+            prev = None
+            for u in us[us.index(units[first[la]]):]:
+                src = prev if u.wipe else u if u.extrude else None
+                if src is None or not mine(src):
+                    continue
+                prev = src
+                if _num(old, first_layer_key(src.feature)) and speed_of(old, src.feature, None, src.tool, 0):
+                    u.f_new = min(u.f, _new_feed(u.f, src.feature, src.xs, src.tool, old, new, 0))
             continue
         live = us[us.index(units[first[la]]):]  # Orca times the layer from its first extrusion
         if not any(u.extrude and mine(u) for u in live):
             continue
         lives[la] = live
         lt = units[first[la]].tool if tool is None else tool
-        t_old = _layer_time(live, lambda u: u.f)
+        t_old = secs[la]
         adj = [u for u in live if _adjustable(u, old) and mine(u)]
         slowed = False
         if adj and _cooling_on(old, lt):
@@ -395,7 +499,9 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
             vmin = 60.0 * (_num(old, "slow_down_min_speed", lt) or 0.0)
             cap = max(u.f for u in adj)
             capped = [u for u in adj if abs(u.f - cap) <= 1.0]
-            wants = [(u, speed_of(old, u.feature, u.xs, u.tool)) for u in capped]
+            wants = [(u, speed_of(old, u.feature, u.xs, u.tool, rank[la])) for u in capped]
+            wants = [(u, min(w, own[u.tool, la]) if w and u.feature in ("outer wall", "inner wall") and (u.tool, la) in own else w)
+                     for u, w in wants]
             at_min = abs(cap - vmin) <= 1.0
             if (t_old <= sdl * 1.03 and any(w and 60.0 * w > cap * 1.02 for _, w in wants)) or \
                (at_min and t_old < sdl * 1.03):
@@ -424,13 +530,13 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
         for u in live:
             if u.wipe and prev is not None:
                 if mine(prev):
-                    u.f_new = _new_feed(u.f, prev.feature, prev.xs, prev.tool, old, new)
+                    u.f_new = _new_feed(u.f, prev.feature, prev.xs, prev.tool, old, new, rank[la], own.get((prev.tool, la)))
                 continue
             if not u.extrude:
                 continue
             prev = u
             if mine(u):
-                u.f_new = _new_feed(u.f_new, u.feature, u.xs, u.tool, old, new)
+                u.f_new = _new_feed(u.f_new, u.feature, u.xs, u.tool, old, new, rank[la], own.get((u.tool, la)))
         # 3. the new slowdown, at Orca's measure of the layer time
         if _cooling_on(new, lt):
             sdl_n = _num(new, "slow_down_layer_time", lt)
@@ -486,7 +592,7 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
             v = float(_S.search(ln).group(1))
             pairs = [((_num(old, "travel_acceleration") or 0.0), (_num(new, "travel_acceleration") or 0.0))] \
                 if m204_first[i] else \
-                [(accel_of(old, feat, la == 1), accel_of(new, feat, la == 1)),
+                [(accel_of(old, feat, not rank.get(la, 1)), accel_of(new, feat, not rank.get(la, 1))),
                  (_num(old, "default_acceleration") or 0.0, _num(new, "default_acceleration") or 0.0)]
             for o, n_ in pairs:
                 if o and abs(v - o) < 0.5:

@@ -238,9 +238,57 @@ def slicer_spot(text, sh):
     return float(x[1]) + dx * c - dy * s, float(y[1]) + dx * s + dy * c
 
 
-def place(box, cfg, hx, hy, gap, spot=None):
-    """Centre of the tower: the slicer's own spot if it is clear of the part, else beside the part; inside the
-    area both of the plate and of every nozzle."""
+_IJ = re.compile(r"([IJ])(-?\d*\.?\d+)")
+SPOT = 2.0                                           # mm, the grid the free spots between the parts are looked for on
+
+
+def taken(lines):
+    """Cells of the plate something is printed on, in any layer."""
+    out = set(); x = y = debt = 0.0
+    for ln in itertools.islice(lines, next((i for i, q in enumerate(lines) if q.startswith(LAYER)), 0), stop_line(lines)):
+        if ln[:3] not in ("G0 ", "G1 ", "G2 ", "G3 "):
+            continue
+        w = {k: float(v) for k, v in _W.findall(ln.split(";")[0])}; nx, ny, e = w.get("X", x), w.get("Y", y), w.get("E", 0.0)
+        if e > 0 and debt <= 1e-6 and (nx != x or ny != y):
+            r = 0.0
+            if ln[:2] in ("G2", "G3"):                         # the whole circle of the arc, for simplicity up to its chord
+                c = {k: float(v) for k, v in _IJ.findall(ln.split(";")[0])}
+                r = min(math.hypot(c.get("I", 0.0), c.get("J", 0.0)), math.hypot(nx - x, ny - y))
+            n = int(math.hypot(nx - x, ny - y) / SPOT) + 1; k = math.ceil(r / SPOT)
+            for q in range(n + 1):
+                a, b = int((x + (nx - x) * q / n) // SPOT), int((y + (ny - y) * q / n) // SPOT)
+                if k:
+                    out.update((a + i, b + j) for i in range(-k, k + 1) for j in range(-k, k + 1))
+                else:
+                    out.add((a, b))
+        debt = max(0.0, debt - e); x, y = nx, ny
+    return out
+
+
+def between(cells, area, hx, hy, mid):
+    """Centre of a free spot of the plate for the tower, the nearest to mid, or None. hx, hy: half its size with the gap."""
+    x0, y0, x1, y1 = area; w, h = int(x1 // SPOT) + 2, int(y1 // SPOT) + 2
+    pre = [[0] * (w + 1) for _ in range(h + 1)]               # cells taken in the rectangle from the corner
+    for j in range(h):
+        row = 0
+        for i in range(w):
+            row += (i, j) in cells; pre[j + 1][i + 1] = pre[j][i + 1] + row
+    best = None
+    for j in range(int((y1 - y0) // SPOT) + 1):
+        for i in range(int((x1 - x0) // SPOT) + 1):
+            cx, cy = x0 + i * SPOT, y0 + j * SPOT; d = math.hypot(cx - mid[0], cy - mid[1])
+            if best and d >= best[0]:
+                continue
+            a, b = max(0, int((cx - hx) // SPOT)), max(0, int((cy - hy) // SPOT))
+            c, e = min(w, int((cx + hx) // SPOT) + 1), min(h, int((cy + hy) // SPOT) + 1)
+            if pre[e][c] - pre[b][c] - pre[e][a] + pre[b][a] == 0:
+                best = d, cx, cy
+    return best and (round(best[1], 3), round(best[2], 3))
+
+
+def place(box, cfg, hx, hy, gap, spot=None, lines=()):
+    """Centre of the tower: the slicer's own spot if it is clear of the parts, else beside them, else the nearest free
+    spot between them; inside the area both of the plate and of every nozzle."""
     areas = []
     for a in [str(cfg.get("printable_area", ""))] + str(cfg.get("extruder_printable_area", "")).split("#"):
         n = _nums(a.replace("x", " "))
@@ -258,7 +306,12 @@ def place(box, cfg, hx, hy, gap, spot=None):
     for cx, cy in ((box[2] + gap + hx, my), (box[0] - gap - hx, my), (mx, box[3] + gap + hy), (mx, box[1] - gap - hy)):
         if x0 + hx <= cx <= x1 - hx and y0 + hy <= cy <= y1 - hy:
             return round(cx, 3), round(cy, 3)
-    raise Unsuited("no room for the tower beside the part")
+    if x1 - hx >= x0 + hx and y1 - hy >= y0 + hy:
+        c = between(taken(lines), (x0 + hx, y0 + hy, x1 - hx, y1 - hy), hx + gap, hy + gap, (mx, my)) if lines else None
+        if c:
+            return c
+    raise Unsuited(f"no room for the tower: it needs a free spot of {2 * (hx + gap):.0f} x {2 * (hy + gap):.0f} mm between the parts. "
+                   "Move them apart or to another plate, or switch Even Time off for this one")
 
 
 def curve(z, t, slope):
@@ -808,12 +861,12 @@ def slowed(lines, la, v, pause):
 
 
 # ---- parts with different layer heights ------------------------------------------------------------------------------
-def tracks(layers, cum, starts, swaps):
+def tracks(layers, cum, starts, swaps, base=1):
     """{part: [(layer, seconds from the start of that layer to the part)]}: parts with different layer heights take
     turns, and what a wall sees is the time since the nozzle was on the same part the last time."""
     out = {}
     for i, (la, a) in enumerate(zip(layers, starts)):
-        for k, at in la["objs"].items() if i else ():            # the first layer is slow for the bed's sake
+        for k, at in la["objs"].items() if i >= base else ():    # the layers below are slow for the bed's sake
             out.setdefault(k, []).append((i, cum[at] - cum[a] - sum(cum[min(q, at)] - cum[p] for p, q in swaps if a <= p < at)))
     return {k: q for k, q in out.items() if len(q) > 2}
 
@@ -838,12 +891,13 @@ def shares(z, tr, lt, on, slope, level, max_s, pause):
     """Seconds to add at the end of the layers (those in `on` first, the others only if a pause is allowed), so that the time between the visits to each part changes softly.
     A second put between two visits to one part lies between two visits to the others too: it goes where most of them
     lack it."""
-    add = [0.0] * len(lt)
+    add = [0.0] * len(lt); todo = set()                      # a part once begun is brought all the way, not to just below "steep"
     for _ in range(12):
         now = [a + b for a, b in zip(lt, add)]; need = []
-        for q in tr.values():
+        for k, q in tr.items():
             w = rounds(q, now); t = [min(c, max_s) for _, _, c in w]
-            if steep([z[b] for _, b, _ in w], t, slope / 100):
+            if k in todo or steep([z[b] for _, b, _ in w], t, slope / 100):
+                todo.add(k)
                 need += [[a, b, g - c] for (a, b, _), c, g in zip(w, t, goals([z[b] for _, b, _ in w], t, slope, level)) if g - c > .05]
         if not need:
             break
@@ -896,8 +950,9 @@ def build(text, es, opt=None, progress=None):
     def layer_times(cum, starts, ends, swaps):
         return [cum[b] - cum[a] - sum(cum[min(q, b)] - cum[p] for p, q in swaps if a <= p < b) for a, b in zip(starts, ends)]
 
+    base = min(max(1, int(num("slow_down_layers", 0))), n)   # the first layer and those the slicer climbs to full speed on
     say(0.2, "comparing the walls"); seen, whole = walls(lines, layers)
-    tr = tracks(layers, cum, at, swaps); gaps = [b - a > 1 for q in tr.values() for (a, _), (b, _) in zip(q, q[1:])]
+    tr = tracks(layers, cum, at, swaps, base); gaps = [b - a > 1 for q in tr.values() for (a, _), (b, _) in zip(q, q[1:])]
     if top >= 0 or sum(gaps) <= .05 * len(gaps):             # else the parts take turns
         tr = {}
         if sum(k > 1 for k in seen) > .25 * n:
@@ -909,13 +964,13 @@ def build(text, es, opt=None, progress=None):
     edges = sorted(breaks(lines, layers, [i for i in range(1, n - 1) if abs(was[i] - was[i + 1]) > .05 * was[i]
                                           or abs(L[near(i + 3)] - 2 * L[i] + L[near(i - 3)]) > 1]))
     edges = [i for i in edges if i - 1 not in edges]         # a ledge is seen from the layer above it too
-    cut = sorted(set(edges) | {i for i in range(1, n - 1) if not whole[i]})
-    parts = [(a, b, steep([la["z"] for la in layers[a:b]], was[a:b], slope / 100)) for a, b in zip([1] + [i + 1 for i in cut], [i + 1 for i in cut] + [n])]
+    cut = sorted(set(edges) | {i for i in range(1, n - 1) if not whole[i]} - set(range(base)))
+    parts = [(a, b, steep([la["z"] for la in layers[a:b]], was[a:b], slope / 100)) for a, b in zip([base] + [i + 1 for i in cut], [i + 1 for i in cut] + [n])]
     zs, on = [la["z"] for la in layers], None
     if tr:
         edges, whole = [], [True] * n; lt = layer_times(cum, at, at[1:], swaps)
         add = shares(zs, tr, lt, rungs(zs), slope, level, max_s, opt["pause"]); last = max((i for i in range(n) if add[i] > .05), default=0)
-        parts = [(1, n, last > 0)]; on = rungs(zs[:last + 2], {i for i in range(n) if add[i] > .05})
+        parts = [(base, n, last > 0)]; on = rungs(zs[:last + 2], {i for i in range(n) if add[i] > .05})
         for i, h in on.items():
             layers[i]["h"] = layers[i]["close"]["h"] = h
     if not any(q for _, _, q in parts):
@@ -929,7 +984,7 @@ def build(text, es, opt=None, progress=None):
         sh = own_shape(cfg, layers[-1]["z"]); step = WIDTH1 - .043
         brim = round(sh["brim"] / step) if sh["brim"] > 0 else 0
         o = own_outline(sh, 0, -brim * step - WIDTH1 / 2); hx, hy = max(abs(q[0]) for q in o), max(abs(q[1]) for q in o)
-        c = place(box, cfg, hx, hy, opt["gap"], slicer_spot(text, sh))
+        c = place(box, cfg, hx, hy, opt["gap"], slicer_spot(text, sh), lines)
         a, b = sh["w"] / 2 - 1.5 * WIDTH, sh["d"] / 2 - 1.5 * WIDTH; body = (-a, -b, a, b)
         for i, la in enumerate(layers):
             widths[i] = WIDTH if i else WIDTH1; epm = bead(widths[i], la["h"]) * per_mm3(la["fil"])
@@ -1004,11 +1059,16 @@ def build(text, es, opt=None, progress=None):
         ends = starts[1:] + [stop]
         return new, t, layer_times(cum, starts, ends, changes(out)), [sum(cum[b] - cum[a] for a, b in s) for s in spans]
 
-    say(0.35, "building the tower"); new, t, lt, tw = assemble(); least = lt[:]; lt0 = since(lt)
-    goal = lt[:1]
-    for a, b, need in parts:
-        c1 = goals([la["z"] for la in layers[a:b]], [min(q, max_s) for q in lt0[a:b]], slope, level) if need else lt0[a:b]
-        goal += [p + max(0.0, q - r) for p, q, r in zip(lt[a:b], c1, lt0[a:b])]
+    say(0.35, "building the tower"); new, t, lt, tw = assemble(); least = lt[:]
+    goal = lt[:]
+    for _ in range(4 if any(k > 1 for k in seen) else 1):    # walls seen every other layer: seconds added to a layer are in the next one's time too
+        before, now = goal[:], since(goal)
+        for a, b, need in parts:
+            if need:
+                c1 = goals([la["z"] for la in layers[a:b]], [min(q, max_s) for q in now[a:b]], slope, level)
+                goal[a:b] = [p + max(0.0, q - r) for p, q, r in zip(goal[a:b], c1, now[a:b])]
+        if max(abs(p - q) for p, q in zip(goal, before)) < .05:
+            break
     if tr:
         goal = [a + b for a, b in zip(lt, shares(zs, tr, lt, on, slope, level, max_s, opt["pause"]))]
     for step in range(6):
