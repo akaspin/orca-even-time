@@ -1463,6 +1463,12 @@ def settle(gcode: str, cfg: dict | None = None, kin: dict | None = None, max_tim
     if kin is None:
         pr(0.02, "timing the moves")
         kin = gk.compute_kinematics(gcode, cfg)
+    painted = frozenset()
+    if marked:
+        import marker_filament as mf
+        whole, (gcode, painted) = gcode, mf.cut(gcode, kin["segments"], marked, "speed", int(_num(cfg, "wall_loops") or 2))
+        if gcode != whole:                                # lines are cut where a mark begins and ends
+            kin = gk.compute_kinematics(gcode, cfg)
     pr(0.15, "measuring the walls")
     times, exact = _times(gcode, cfg, kin)
     t0 = sum(times)
@@ -1470,10 +1476,8 @@ def settle(gcode: str, cfg: dict | None = None, kin: dict | None = None, max_tim
     tools = wall_tools(kin)
     multi = len(tools) > 1
     steps = {}
-    inside = painted = frozenset()
+    inside = frozenset()
     if marked:
-        import marker_filament as mf
-        painted = mf.lines(gcode, kin["segments"], marked, "speed", int(_num(cfg, "wall_loops") or 2))
         report["marked_lines"] = len(painted)
     if any(q.skip_inside for q in ((tunes or {}).values() if tunes else ())) or tune.skip_inside:
         pr(0.2, "looking for recesses")

@@ -157,7 +157,10 @@ wall. It must not be the filament of a whole part.
 | `even_speed: off` | Even Speed does not slow them down and does not measure them: they print at the speed they were sliced with, or at the new one if that is faster |
 | `even_time: off` | Even Time slows them first, down to 10 mm/s, where a layer is short of time; the tower takes only what is left. Often none is needed |
 
-An inner wall that backs a visible outer wall is evened even inside a mark: its bumps show through.
+**A mark goes straight through the walls.** A spot on the outer wall takes the inner walls behind it too, square to the wall,
+down to the innermost one, however thin the modifier or the paint is. It ends where the spot ends: a line that runs on past it is cut
+there, and the rest is evened as before. An inner wall that also backs a visible outer wall (a thin rib marked on one side) is
+evened: its bumps show through. Spots and gaps shorter than 1 mm along the line are passed over.
 
 **Without the plugin such a project prints with real filament changes and a purge tower.** If you remove the plugins
 from the process, take the marks off too. The preview tells: with the plugins working the second filament uses 0 g.

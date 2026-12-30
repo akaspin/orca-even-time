@@ -986,20 +986,23 @@ def lent(lines, starts, spare, need, floor=SPARE_MIN):
 
 
 def unseen(text, cfg, es, marked, inside):
-    """{line: mm} of the walls and tops nobody looks at: marked with a marking filament, or inside recesses."""
+    """(the G-code with its lines cut at the edges of the marks, {line: mm} of the walls and tops nobody looks at: marked
+    with a marking filament, or inside recesses)."""
     import gcode_kinematics as gk
     import inside_details as idt
     segs = gk.compute_kinematics(text, cfg)["segments"]; loops = int((_nums(cfg.get("wall_loops", 2)) or [2])[0]); num = set()
     if marked:
         import marker_filament as mf
-        num |= mf.lines(text, segs, marked, "time", loops)
+        whole, (text, num) = text, mf.cut(text, segs, marked, "time", loops)
+        if text != whole:
+            segs = gk.compute_kinematics(text, cfg)["segments"]
     if inside:
-        num |= idt.find(text, segs, loops)
+        num = num | idt.find(text, segs, loops)
     of = idt.ordinals(text.splitlines()); out = {}
     for s in segs if num else ():
         if s.e > 0 and of.get(s.line) in num:
             out[s.line] = out.get(s.line, 0.0) + s.length
-    return out
+    return text, out
 
 
 def biggest(text, t):
@@ -1013,9 +1016,10 @@ def build(text, es, opt=None, progress=None, marked=None):
     """(new g-code, report dict). marked: places marked with a marking filament (marker_filament): they are slowed
     first where a layer is too short, the tower takes the rest."""
     text = text.replace("\r\n", "\n"); opt = options(opt); cfg = es.parse_config(text); check_last(cfg)
-    spare = unseen(text, cfg, es, marked, opt["inside"]) if marked or opt["inside"] else {}
+    whole = text
+    text, spare = unseen(text, cfg, es, marked, opt["inside"]) if marked or opt["inside"] else (text, {})
     if not spare:
-        return _build(text, es, opt, progress)
+        return _build(whole, es, opt, progress)
     now = text
     for _ in range(4):
         got = {}
@@ -1031,7 +1035,7 @@ def build(text, es, opt=None, progress=None, marked=None):
             break
         now = "\n".join(extra)
     if now == text:
-        return _build(text, es, opt, progress)
+        return _build(whole, es, opt, progress)
     a, b = es._times(text, cfg, {"segments": []})[0], es._times(now, cfg, {"segments": []})[0]
     jump = biggest(text, a), biggest(now, b); now = es._retime(text, now, a, b, True)
     took = f"unseen walls took {(sum(b) - sum(a)) / 60:.0f} min"
