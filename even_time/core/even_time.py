@@ -33,6 +33,7 @@ MARK = ("; CHANGE_LAYER", "; Z_HEIGHT:", "; LAYER_HEIGHT:")
 LAYER, FAN_MARK = "; CHANGE_LAYER", ";_SET_FAN_SPEED_CHANGING_LAYER"
 WIDTH = WIDTH1 = 0.5                                 # line width of the tower, the slicer's own (nozzle x 1.25); first layer
 TRAVEL, LIFT = 60000, 0.4
+SPARE_MIN = 10.0                                     # mm/s, no slower on the walls nobody looks at
 # key: (default, lowest, highest)
 OPTIONS = {
     "slope": (3.0, 0.5, 50.0),             # %/mm, the layer time changes no faster than this
@@ -40,6 +41,7 @@ OPTIONS = {
     "max_s": (60.0, 5.0, 600.0),           # s, beyond it a step in time counts less and less
     "speed_min": (5.0, 2.0, 500.0),        # mm/s on the tower where time is short; its looks do not matter
     "pause": (True, None, None),           # wait above the tower where the slowest tower is not enough
+    "inside": (False, None, None),         # walls inside recesses (inside_details) are slowed before the tower is
     "gap": (6.0, 2.0, 100.0),              # own tower: mm to the part
 }
 _W = re.compile(r"([XYZEFS])(-?\d*\.?\d+)")
@@ -951,8 +953,99 @@ def shares(z, tr, lt, on, slope, level, max_s, pause):
     return add
 
 
-def build(text, es, opt=None, progress=None):
-    """(new g-code, report dict)"""
+def lent(lines, starts, spare, need, floor=SPARE_MIN):
+    """The lines with those in `spare` ({line: mm}) slowed on each layer until it is `need` seconds longer, or they run at
+    `floor` mm/s: walls that nobody looks at take the time before a tower does."""
+    cur, layer, rows, at = 0.0, -1, {}, set(starts)
+    feed = {}
+    for i, ln in enumerate(lines):
+        if i in at:
+            layer += 1
+        if ln[:3] in ("G0 ", "G1 ", "G2 ", "G3 "):
+            cur = next((float(x) for a, x in _W.findall(ln.split(";")[0]) if a == "F"), cur)
+            if i in spare and 0 <= layer < len(need) and need[layer] > .05 and cur > floor * 60:
+                rows.setdefault(layer, []).append((spare[i], cur / 60)); feed[i] = layer
+    cap = {}
+    for la, q in rows.items():
+        lo, hi = floor, max(v for _, v in q)
+        longer = lambda c: sum(d / min(v, c) - d / v for d, v in q)
+        for _ in range(40):
+            c = (lo + hi) / 2
+            lo, hi = (c, hi) if longer(c) > need[la] else (lo, c)
+        cap[la] = floor if longer(floor) <= need[la] else hi
+    out, cur, eff = [], 0.0, 0.0
+    for i, ln in enumerate(lines):
+        if ln[:3] in ("G0 ", "G1 ", "G2 ", "G3 "):
+            q = {a: float(x) for a, x in _W.findall(ln.split(";")[0])}
+            cur = q.get("F", cur); want = min(cur, cap[feed[i]] * 60) if i in feed else cur
+            if want != cur if "F" in q else abs(want - eff) > .5:
+                ln = re.sub(r"\s*F-?\d*\.?\d+", "", ln.split(";")[0]).rstrip() + f" F{_f(want)}"
+            eff = want
+        out.append(ln)
+    return out
+
+
+def unseen(text, cfg, es, marked, inside):
+    """{line: mm} of the walls and tops nobody looks at: marked with a marking filament, or inside recesses."""
+    import gcode_kinematics as gk
+    import inside_details as idt
+    segs = gk.compute_kinematics(text, cfg)["segments"]; loops = int((_nums(cfg.get("wall_loops", 2)) or [2])[0]); num = set()
+    if marked:
+        import marker_filament as mf
+        num |= mf.lines(text, segs, marked, "time", loops)
+    if inside:
+        num |= idt.find(text, segs, loops)
+    of = idt.ordinals(text.splitlines()); out = {}
+    for s in segs if num else ():
+        if s.e > 0 and of.get(s.line) in num:
+            out[s.line] = out.get(s.line, 0.0) + s.length
+    return out
+
+
+def biggest(text, t):
+    """The biggest step in seconds between two layers, the first one and the last one left out."""
+    at = [i for i, ln in enumerate(text.split("\n")) if ln.startswith(LAYER)]
+    q = [sum(t[a:b]) for a, b in zip(at, at[1:])][1:]
+    return max([abs(a - b) for a, b in zip(q, q[1:])] or [0.0])
+
+
+def build(text, es, opt=None, progress=None, marked=None):
+    """(new g-code, report dict). marked: places marked with a marking filament (marker_filament): they are slowed
+    first where a layer is too short, the tower takes the rest."""
+    text = text.replace("\r\n", "\n"); opt = options(opt); cfg = es.parse_config(text); check_last(cfg)
+    spare = unseen(text, cfg, es, marked, opt["inside"]) if marked or opt["inside"] else {}
+    if not spare:
+        return _build(text, es, opt, progress)
+    now = text
+    for _ in range(4):
+        got = {}
+        try:
+            _build(now, es, opt, progress, got.update)
+        except Needless:
+            break
+        need = got.get("need")
+        if not need or max(need) < .1:
+            break
+        lines = now.split("\n"); extra = lent(lines, got["starts"], spare, need)
+        if extra == lines:
+            break
+        now = "\n".join(extra)
+    if now == text:
+        return _build(text, es, opt, progress)
+    a, b = es._times(text, cfg, {"segments": []})[0], es._times(now, cfg, {"segments": []})[0]
+    jump = biggest(text, a), biggest(now, b); now = es._retime(text, now, a, b, True)
+    took = f"unseen walls took {(sum(b) - sum(a)) / 60:.0f} min"
+    try:
+        new, res = _build(now, es, opt, progress)
+    except Needless:
+        new = now.replace("\n", f"\n{STAMP}: {took}, no tower needed\n", 1)
+        res = {"time": (sum(a), sum(b)), "jump": jump, "text": f"{took}, no tower needed; biggest step between layers {jump[0]:.0f} -> {jump[1]:.0f} s; time {sum(a) / 60:.0f} -> {sum(b) / 60:.0f} min"}
+        return new, res
+    res["text"] = f"{took}; " + res["text"]; res["time"] = (sum(a), res["time"][1]); res["jump"] = (jump[0], res["jump"][1])
+    return new, res
+
+
+def _build(text, es, opt=None, progress=None, lacks=None):
     say = progress or (lambda p, text: None); say(0.02, "reading the layers")
     opt = options(opt); slope, level, max_s, v_min = (opt[k] for k in ("slope", "level", "max_s", "speed_min"))
     text = text.replace("\r\n", "\n"); lines = text.split("\n"); cfg = es.parse_config(text); check_last(cfg)
@@ -1012,6 +1105,13 @@ def build(text, es, opt=None, progress=None):
             layers[i]["h"] = layers[i]["close"]["h"] = h
     if not any(q for _, _, q in parts):
         raise Needless("no wall has a jump in layer time that would show, no tower needed")
+    if lacks:                                                # only asked how many seconds each layer is short of
+        need = [0.0] * n; t = layer_times(cum, at, at[1:], swaps)
+        for a, b, q in parts if not tr else ():
+            if q:
+                most = max(t[a:b]); to, back = scale(max_s, False)
+                need[a:b] = [max(0.0, back(g, most) - k) for g, k in zip(goals(zs[a:b], [to(k) for k in t[a:b]], slope, level), t[a:b])]
+        return lacks({"need": need, "lt": t, "starts": at[:-1]})
     high = max(b for _, b, q in parts if q)                  # no tower above the last wall that needs it
     if tr:
         high = max(on) + 1

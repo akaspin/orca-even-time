@@ -7,7 +7,8 @@ the part: over a hole, at a solid layer, where one of the parts on the plate end
 time of every layer and prints a small tower beside the part that takes up the difference, so the layer
 time changes gradually. It does not become equal everywhere: around a slow layer (a solid one, a bridge over
 a hole), or where a part ends or gets quicker, the time rises and falls over a long stretch of height. The
-moves of the part itself stay as they are.
+moves of the part itself stay as they are, unless you let the walls nobody sees
+[give the time first](#marking-places-with-a-filament).
 
 **Bambu Lab printers only** for now: the plugin reads the G-code OrcaSlicer writes for them. For other printers
 slicing stops with an error; remove Even Time from the process there.
@@ -88,7 +89,15 @@ Nothing needs to be set. To change it: File -> Plugins -> Even Time -> Config.
 | Full effect up to | 60 s | the longer a layer takes beyond this, the less a step in its time shows, and the bigger a step is left; lower = less time added on slow prints |
 | Slowest tower speed | 5 mm/s | where a layer is short of time the tower prints slower, but no slower than this |
 | Pause above the tower | on | where the slowest tower is not enough, the printer waits above it and prints the tower after that; off = such layers stay shorter |
+| Slow potentially inside details first | off | walls inside recesses take the time before the tower does, see below |
 | Distance to the part | 6 mm | how far beside the parts the plugin's own tower stands. OrcaSlicer's prime tower (several filaments) you move yourself |
+
+### Potentially inside details
+
+With this box ticked the walls and floors inside pockets, holes and boxes give the time first: where a layer is short, they slow
+down, to 10 mm/s at the least, and the tower takes only what is left. The inner walls that back the outside are not touched. The
+insides may get visible bands instead, and the plugin cannot tell the bottom of a pocket from the bottom of a vase, so the box is off by
+default. The disc below, Smoothing at Normal: 9 h 31 min instead of 9 h 43 min, no tower and no waiting (it had waits of up to 8 minutes).
 
 What the slider does to a disc of 7.7 hours, with layers of 6 to 9 minutes and one of 16 minutes on top of its floor:
 
@@ -101,6 +110,57 @@ What the slider does to a disc of 7.7 hours, with layers of 6 to 9 minutes and o
 | Full | 3 %/mm | 600 s | 14 h 19 min | 0.9 % |
 
 Light (6 %/mm, 30 s) sees nothing to do on that disc. Where every layer takes less than a minute, Normal is Full already.
+
+**It takes holes too, also those that something has to fit into.** On the disc below it lets go of every bayonet and bolt hole.
+If the part has such holes, leave the box off and mark the pockets one by one.
+
+## What to even, and what not
+
+Even walls cost time, so decide by what each surface is for:
+
+| Surface | Even it |
+|---|---|
+| The outside that is looked at, walls and tops | yes |
+| Where parts fit together: holes for bolts, bayonets, pins and bearings, threads, slides, faces that bear on something | yes: the fit depends on it |
+| Recesses around those holes, pockets that save plastic, ducts: walls and floors | no: mark them, [below](#marking-places-with-a-filament) |
+
+Example, a disc with 14 bayonet holes, 4 bolt holes and 20 pockets between its ribs: the rim and the 18 holes stay even, the
+pockets are marked.
+
+## Marking places with a filament
+
+Where nobody looks and nothing fits (the inside of a pocket, a duct, the back of a part) you can tell the plugins so, place by
+place. OrcaSlicer 2.5 has no plugin settings for a place on the part, so a copy of the filament stands in for them. It
+works the same in Even Time and [Even Speed](https://github.com/akaspin/orca-even-speed).
+
+1. **Copy the filament.** Take the filament the part prints with, save it as a user preset under another name (for
+   example `ABS - unseen`) and write in its **Notes** tab, a line for each plugin to switch off:
+
+       even_speed: off
+       even_time: off
+
+2. **Add it to the project** as one more filament. Give it a colour you see well on the part, and on a printer with two
+   nozzles the same nozzle as the filament of the part.
+3. **Mark the places** with it, either way:
+   - **a modifier**: right click the part, Add Modifier, a box or any other shape around the place, and choose the marking filament for it
+     in the object list. Best for pockets and whole regions, easy to move, and the part keeps its XY size compensation;
+   - **colour painting** (the brush in the toolbar) for faces a box does not fit. OrcaSlicer switches the XY hole and contour
+     compensation off for a painted part.
+4. **Slice.** The plugin has to be in the Slicing Pipeline Plugin list. The preview shows one filament and no filament changes.
+
+The marking filament never prints: right after the part is cut into layers the plugin puts the marked places back into
+it, and OrcaSlicer builds the walls as if nothing had been marked. No filament change, no purging, no seam inside the
+wall. It must not be the filament of a whole part.
+
+| Note | What the plugin does in the marked places |
+|---|---|
+| `even_speed: off` | Even Speed does not slow them down and does not measure them: they print at the speed they were sliced with, or at the new one if that is faster |
+| `even_time: off` | Even Time slows them first, down to 10 mm/s, where a layer is short of time; the tower takes only what is left. Often none is needed |
+
+An inner wall that backs a visible outer wall is evened even inside a mark: its bumps show through.
+
+**Without the plugin such a project prints with real filament changes and a purge tower.** If you remove the plugins
+from the process, take the marks off too. The preview tells: with the plugins working the second filament uses 0 g.
 
 ## Limits
 

@@ -282,12 +282,13 @@ def _pwm(pct):
 class _Unit:
     """One feedrate: the line that sets it and the moves that run at it."""
     __slots__ = ("line", "f", "feature", "extrude", "wipe", "inline", "length", "e", "layer", "tool",
-                 "f_new", "xs", "bare", "box")
+                 "f_new", "xs", "bare", "box", "moves", "left")
 
     def __init__(self, line, f, feature, wipe, inline, layer, tool):
         self.line, self.f, self.feature, self.wipe, self.inline = line, f, feature, wipe, inline
         self.layer, self.tool, self.bare, self.box = layer, tool, False, None
         self.extrude, self.length, self.e, self.f_new, self.xs = False, 0.0, 0.0, f, None
+        self.moves, self.left = [], False
 
     def time(self, f=None):
         f = f if f is not None else self.f_new
@@ -368,6 +369,7 @@ def parse(lines, area):
             b = cur.box or (x, y, x, y)
             cur.box = (min(b[0], x, nx), min(b[1], y, ny), max(b[2], x, nx), max(b[3], y, ny))
             cur.e += e
+            cur.moves.append(i)
             if layer not in first:
                 first[layer] = len(units) - 1
         x, y, z = nx, ny, nz
@@ -438,17 +440,22 @@ def _cooling_on(cfg, tool):
     return bool(_num(cfg, "slow_down_for_layer_cooling", tool, 1)) and (_num(cfg, "slow_down_layer_time", tool) or 0) > 0
 
 
-def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | None = None) -> tuple[str, dict]:
+def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | None = None, leave=frozenset()) -> tuple[str, dict]:
     """G-code sliced with config `old` (parse_config of its own config block), redone with the
     values of `new` (same keys, only the changed ones needed: old merged with them). cooling: how
     short layers are stretched, see slow_down. tool: only the paths of filament T<tool> change
     (a plate of several filaments, each with its own values); the layer time still counts every
-    path. Returns (gcode, report)."""
+    path. leave: motion lines (their numbers among the G0-G3 lines) that nobody sees: they are never slowed and
+    keep their acceleration; only the cooling slowdown still counts them in. Returns (gcode, report)."""
     new = {**old, **new}
     nl = "\r\n" if "\r\n" in gcode[:4096] else "\n"
     lines = gcode.splitlines()
     d = _num(old, "filament_diameter") or 1.75
     units, first = parse(lines, math.pi * d * d / 4.0)
+    if leave:
+        num = {i: n for n, i in enumerate(i for i, ln in enumerate(lines) if ln.startswith(_MOTION))}
+        for u in units:
+            u.left = bool(u.moves) and all(num[i] in leave for i in u.moves)
     by_layer: dict[int, list] = {}
     for u in units:
         by_layer.setdefault(u.layer, []).append(u)
@@ -529,14 +536,15 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
         prev = None
         for u in live:
             if u.wipe and prev is not None:
-                if mine(prev):
+                if mine(prev) and not prev.left:
                     u.f_new = _new_feed(u.f, prev.feature, prev.xs, prev.tool, old, new, rank[la], own.get((prev.tool, la)))
                 continue
             if not u.extrude:
                 continue
             prev = u
             if mine(u):
-                u.f_new = _new_feed(u.f_new, u.feature, u.xs, u.tool, old, new, rank[la], own.get((u.tool, la)))
+                f = _new_feed(u.f_new, u.feature, u.xs, u.tool, old, new, rank[la], own.get((u.tool, la)))
+                u.f_new = max(f, u.f_new) if u.left else f
         # 3. the new slowdown, at Orca's measure of the layer time
         if _cooling_on(new, lt):
             sdl_n = _num(new, "slow_down_layer_time", lt)
@@ -586,7 +594,15 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
                or _pwm(fan_of(new, r["t_new"], r["tool"])) != _pwm(fan_of(old, r["t_old"], r["tool"]))}
     fan_from = max(int(_num(old, "close_fan_the_first_x_layers") or 0) + 1, int(_num(old, "full_fan_speed_layer") or 0))
     out, st_old, st_new, started = [], None, None, set()
+    left = {u.line: u.left for u in units if u.extrude} if leave else {}
+    acc = [None, None, None]              # the acceleration in effect: as sliced, with the new values, written last
     for i, ln in enumerate(lines):
+        if i in left:                     # the slicer writes an acceleration only where it changes
+            want = acc[0] if left[i] else acc[1]
+            if want and want != acc[2]:
+                out.append(want)
+                acc[2] = want
+        as_sliced = ln
         if ln.startswith("M204 S") and nxt_ext[i] and (tool is None or nxt_ext[i][2] == tool):
             feat, la, _ = nxt_ext[i]
             v = float(_S.search(ln).group(1))
@@ -600,6 +616,8 @@ def apply(gcode: str, old: dict, new: dict, cooling: str = "orca", tool: int | N
                         ln = _S.sub(f"S{n_:g}", ln, count=1)
                         accel_changed += 1
                     break
+        if leave and ln.startswith("M204 S"):
+            acc = [as_sliced, ln, ln]
         m = PART_FAN.match(ln)
         if m:
             v = int(m.group(1))

@@ -35,11 +35,13 @@ try:
     from . import gcode_kinematics as gk          # scripts/lib as a package
     from . import gcode_settings as gs
     from . import gcode_time as gt
+    from . import inside_details as idt
     from . import np_plan
 except ImportError:                               # plugin wheel: core/ on sys.path
     import gcode_kinematics as gk
     import gcode_settings as gs
     import gcode_time as gt
+    import inside_details as idt
     import np_plan
 
 CLASSES = {"outer wall": "outer", "inner wall": "inner"}
@@ -84,6 +86,7 @@ class Tune:
     cooling: str = "orca"              # cooling slowdown: "orca" (as the slicer) or "hidden_first"
     top: bool = True                   # the top surfaces too: speed and acceleration, as far as `apply` allows
     first: bool = True                 # the first layer too: its own speeds lowered, never its acceleration
+    skip_inside: bool = False          # walls and top surfaces inside recesses stay as sliced (inside_details)
 
     @classmethod
     def from_config(cls, c: dict) -> "Tune":
@@ -103,7 +106,8 @@ class Tune:
                    max_time_increase=(math.inf if c.get("max_time_increase") in (None, "", "auto")
                                       else f("max_time_increase", math.inf, 0.0) / 100.0),
                    apply=apply, cooling="hidden_first" if c.get("cooling") == "hidden_first" else "orca",
-                   top=c.get("apply_top", True) is not False, first=c.get("apply_first", True) is not False)
+                   top=c.get("apply_top", True) is not False, first=c.get("apply_first", True) is not False,
+                   skip_inside=c.get("skip_inside") is True)
 
 
 def _group_of(key: str) -> str:
@@ -452,17 +456,22 @@ def _quiet(_text):
 def analyze(gcode: str, cfg: dict | None = None, kin: dict | None = None,
             max_time_increase: float = 0.10, preset_rules: bool = True,
             dq_max: float = DQDT_MAX, tune: Tune | None = None, tool: int | None = None,
-            note=_quiet) -> dict:
+            note=_quiet, leave=frozenset()) -> dict:
     """preset_rules=False: the G-code as it is (equalize); the ABS cooling time is not assumed
     to be lowered to 5 s, so the cooling slowdown limits the wall speed for ABS too.
     tune: goals and limits (Tune); without it the defaults with max_time_increase and dq_max.
     tool: only the walls of filament T<tool> (a plate of several filaments); the times stay the plate's.
-    note(text): called with what is being tried right now (a wall speed, an acceleration)."""
+    note(text): called with what is being tried right now (a wall speed, an acceleration).
+    leave: motion lines (inside_details.find) that say nothing about the walls to be evened."""
     tune = tune or Tune(max_time_increase=max_time_increase, dq_max=dq_max)
     max_time_increase, dq_max = tune.max_time_increase, tune.dq_max
     cfg = cfg if cfg is not None else parse_config(gcode)
     kin = kin if kin is not None else gk.compute_kinematics(gcode, cfg)
     segs = kin["segments"]
+    if leave:
+        num = idt.ordinals(gcode.splitlines())
+        segs = [s for s in segs if num.get(s.line) not in leave]
+        kin = {**kin, "even": segs}
     skip = _own_paced(segs, cfg, kin["layer_times"])
     groups = _groups(segs, skip)
     if tool is not None:
@@ -612,7 +621,7 @@ def _joint(groups, gs, paces, kin, cfg, limits, dq_max, tune=None, tgt=None, not
     tops: dict = {}
     if tune.top and "speed" in tune.apply:
         now = {id(old): n for old, n in rest}
-        for x in kin["segments"]:
+        for x in kin.get("even") or kin["segments"]:
             if x.layer in wall and x.e > 0 and x.feature.strip().lower() == "top surface":
                 tops[x.layer] = tops.get(x.layer, 0.0) + now.get(id(x), x).seg_time
     # as fast as the flow headroom allows, the wall speed may go above the current one
@@ -1299,7 +1308,7 @@ def wall_tools(kin: dict) -> list[int]:
     return sorted({t for (k, t) in _groups(kin["segments"])})
 
 
-def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
+def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top, leave=frozenset()):
     """One filament's pick (tool=None: the whole plate as one), on `gcode` as it is now. t_ref: the
     print time the time limit counts from. Returns None (nothing to change) or the step."""
     cooling = tune.cooling if "cooling" in tune.apply else "orca"
@@ -1308,7 +1317,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
     def note(text):
         pr.toward(top, f"{stage[0]}: {text}", 0.08)
 
-    a = analyze(gcode, cfg, kin, tune=tune, tool=tool, note=note)
+    a = analyze(gcode, cfg, kin, tune=tune, tool=tool, note=note, leave=leave)
     ext = (a.get("nozzles") or [{"extruder": 1}])[0]["extruder"] - 1
     base = for_nozzle(cfg, ext)
     vals: dict = {}
@@ -1321,7 +1330,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
         w = _num(v, "outer_wall_speed") or _num(v, "inner_wall_speed")
         stage[0] = "check on the new G-code"
         pr.toward(to, "rewriting the G-code" + (f" with walls {w:g} mm/s" if w else ""), 0.15)
-        o, r = gs.apply(gcode, base, v, cooling, tool)
+        o, r = gs.apply(gcode, base, v, cooling, tool, leave)
         return o, r, _with_values(cfg, v, ext, tool)
 
     def run(v):
@@ -1344,7 +1353,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
         vals.update(step)
         step_rep["rounds"].append(step)
         out, rep, cur, kin_out = run(vals)
-        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note, leave=leave)
     if not vals:
         return None
     # the time limit, on the result: faster walls until it fits; then the accelerations as sliced
@@ -1379,7 +1388,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
             return {"time_limit": {"applied": False, "over_s": round(t_out - t_ref, 1)}}
         vals = rest
         out, rep, cur, kin_out = run(vals)
-        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note, leave=leave)
         t_out = seconds(out, cur, kin_out)
     if t_out > limit and "top_surface_speed" in vals:
         # the walls come first: faster top surfaces until it fits, else they stay as sliced
@@ -1404,7 +1413,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
             why = f"; raised from {v_top:g} to keep the extra print time within {tune.max_time_increase * 100:g}%"
             rows["top_surface_speed"] = dict(rows["top_surface_speed"], why=rows["top_surface_speed"]["why"] + why)
         kin_out = gk.compute_kinematics(out, cur)
-        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note, leave=leave)
         t_out = seconds(out, cur, kin_out)
     if t_out > limit:
         over_s = t_out - t_ref
@@ -1421,7 +1430,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
         kin_out = gk.compute_kinematics(out, cur)
         for k in dropped:
             rows.pop(k, None)
-        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note)
+        a = analyze(out, cur, kin_out, tune=tune, tool=tool, note=note, leave=leave)
         step_rep["time_limit"] = {"applied": True, "speed": speed, "from": v0, "dropped": dropped}
         why = f"to keep the extra print time within {tune.max_time_increase * 100:g}%"
         for k in ("outer_wall_speed", "inner_wall_speed"):
@@ -1436,7 +1445,7 @@ def _settle_tool(gcode, cfg, kin, tune, pr, tool, rounds, t_ref, top):
 
 def settle(gcode: str, cfg: dict | None = None, kin: dict | None = None, max_time_increase: float = math.inf,
            dq_max: float = DQDT_MAX, rounds: int = 4, tune: Tune | None = None,
-           progress=None, tunes: dict | None = None) -> tuple[str, dict]:
+           progress=None, tunes: dict | None = None, marked: dict | None = None) -> tuple[str, dict]:
     """The recommendations applied to the G-code, as a slice with them would come out: wall
     speed, accelerations, cooling time and fan (gcode_settings.apply redoes Orca's cooling
     slowdown and fan). The pick is re-made on the result until it holds, the way two slices with
@@ -1444,6 +1453,7 @@ def settle(gcode: str, cfg: dict | None = None, kin: dict | None = None, max_tim
     checked on the result itself: over it, the wall speed goes up in steps of 5 until it fits.
     A plate of several filaments: each filament's walls get their own pick, by its own rules and
     its own Tune (tunes: {T index: Tune}, the others use tune), one after the other.
+    marked: places the user marked with a marking filament (marker_filament), never slowed for looks.
     progress(share, text): see Progress. report["recs"]: the applied changes as recommend() rows
     against the original preset. Returns (gcode, report)."""
     tune = tune or Tune(max_time_increase=max_time_increase, dq_max=dq_max)
@@ -1460,13 +1470,22 @@ def settle(gcode: str, cfg: dict | None = None, kin: dict | None = None, max_tim
     tools = wall_tools(kin)
     multi = len(tools) > 1
     steps = {}
+    inside = painted = frozenset()
+    if marked:
+        import marker_filament as mf
+        painted = mf.lines(gcode, kin["segments"], marked, "speed", int(_num(cfg, "wall_loops") or 2))
+        report["marked_lines"] = len(painted)
+    if any(q.skip_inside for q in ((tunes or {}).values() if tunes else ())) or tune.skip_inside:
+        pr(0.2, "looking for recesses")
+        inside = idt.find(gcode, kin["segments"], int(_num(cfg, "wall_loops") or 2))
+        report["inside_lines"] = len(inside)
     out, kin_out, cur = gcode, kin, cfg
     for i, t in enumerate(tools if multi else [None]):
         tn = (tunes or {}).get(t if multi else (tools[0] if tools else 0), tune)
         lo, hi = 0.25 + 0.65 * i / max(1, len(tools)), 0.25 + 0.65 * (i + 1) / max(1, len(tools))
         pr(lo, "picking the wall speed" + (f" for filament {t + 1}" if multi else ""))
         st = _settle_tool(out, cur, kin_out, tn, Progress(lambda p, txt, t=t: pr(lo + (hi - lo) * p, (f"filament {t + 1}, " if multi else "") + txt)),
-                          t, rounds, t0, 0.8)
+                          t, rounds, t0, 0.8, painted | (inside if tn.skip_inside else frozenset()))
         pr(hi, "picked")
         if st is None:
             continue

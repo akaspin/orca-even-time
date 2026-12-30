@@ -6,7 +6,7 @@
 # name = "Even Time"
 # description = "Smooths the layer-time graph of the whole slice with a sacrificial tower: its own beside the part, or the prime tower of a multi-filament print, continued to the top. Has to be the last plugin in the list."
 # author = "akaspin"
-# version = "0.1.4"
+# version = "0.1.5"
 # type = "slicing-pipeline"
 # ///
 """Even Time (slicing pipeline, psGCodePostProcess)."""
@@ -37,7 +37,7 @@ def _load(name, file):
 
 # the same as OPTIONS in the core; not read from there: Orca asks for them while it loads the plugin,
 # and an import at that moment brings up a permission dialog
-_DEFAULTS = {"slope": 3.0, "level": 0.0, "max_s": 60.0, "speed_min": 5.0, "pause": True, "gap": 6.0}
+_DEFAULTS = {"slope": 3.0, "level": 0.0, "max_s": 60.0, "speed_min": 5.0, "pause": True, "gap": 6.0, "inside": False}
 
 _CONFIG_UI = """
 <style>
@@ -83,6 +83,9 @@ _CONFIG_UI = """
 <div class="row"><label for="pause">Pause above the tower</label>
   <span><input type="checkbox" id="pause"></span>
   <span class="hint">where the slowest tower is not enough; off: such layers stay shorter</span></div>
+<div class="row"><label for="inside">Slow potentially inside details first</label>
+  <span><input type="checkbox" id="inside"></span>
+  <span class="hint">walls and floors inside pockets, holes and boxes slow down where a layer is short of time, the tower takes only the rest. Their looks suffer: leave it off for a vase or an open box. To choose the places yourself, mark them with a filament, see the README</span></div>
 <div class="row"><label for="gap">Distance to the part</label>
   <span><input type="number" id="gap" min="2" max="100" step="1"><span class="unit">mm</span></span>
   <span class="hint">with one filament the tower stands so far beside the parts, or on the free spot between them if there is no room beside. With several, move Orca's own prime tower</span></div>
@@ -262,6 +265,16 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
         return _CONFIG_UI.replace("__DEFAULTS__", json.dumps(_DEFAULTS))
 
     def execute(self, ctx):
+        if ctx.step == orca.slicing.Step.posSlice and ctx.object is not None:
+            old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                import marker_filament as mf
+                said = mf.on_slice(orca, ctx, "Even Time")
+                return orca.ExecutionResult.success(f"Even Time: {said}" if said else "")
+            except Exception as e:                  # without the marks the part is sliced as Orca does it
+                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"Even Time failed: {e!r}")
+            finally:
+                sys.dont_write_bytecode = old
         if ctx.step != orca.slicing.Step.psGCodePostProcess or not ctx.gcode_path:
             return orca.ExecutionResult.success()
         old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
@@ -288,7 +301,8 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
             except (TypeError, ValueError):
                 c = {}
             try:
-                out, rep = et.build(g, es, c, progress)
+                import marker_filament as mf
+                out, rep = et.build(g, es, c, progress, {k: m for k, (_, m) in mf.store().items()})
             except _Cancelled:
                 _PANEL.finish("Even Time: slicing cancelled, nothing changed")
                 return orca.ExecutionResult.skipped("Even Time: cancelled")
