@@ -33,7 +33,7 @@ jobs:
           [ "${TAG#v}" = "$want" ] || { echo "::error::tag $TAG != plugin version $want"; exit 1; }
       - name: Tests
         run: |
-          python -m pip install -q pytest
+          python -m pip install -q pytest numpy
           python -m pytest -q tests
       - name: Build
         run: |

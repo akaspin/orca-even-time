@@ -18,7 +18,7 @@ SLOPE, LEVEL, MAX_S = lt.OPTIONS["slope"][0], lt.OPTIONS["level"][0], lt.OPTIONS
 
 def goal(t):
     """The layer times the tower is built for, as in build()."""
-    return [max(a, b) for a, b in zip(t, lt.goals(Z, [min(q, MAX_S) for q in t], SLOPE, LEVEL))]
+    return [max(a, lt.spent(b, MAX_S, max(t))) for a, b in zip(t, lt.goals(Z, [lt.felt(q, MAX_S) for q in t], SLOPE, LEVEL))]
 
 
 def steepest(t):
@@ -47,10 +47,47 @@ def test_slow_layers_side_by_side_and_apart():
     assert steepest(goal(t)) <= SLOPE / 100 * H * 45 + 1e-9
 
 
-def test_over_the_limit_only_the_layer_itself_stands_out():
-    t = [15.0] * N; t[50] = MAX_S + 100
-    g = goal(t)
-    assert g[50] == MAX_S + 100 and steepest(g[:50]) <= SLOPE / 100 * H * MAX_S + 1e-9 and steepest(g[51:]) <= SLOPE / 100 * H * MAX_S + 1e-9
+@pytest.mark.parametrize("base, peak", [(15.0, 160.0), (61.0, 110.0), (380.0, 960.0)])
+def test_slow_layers_beyond_the_limit_are_spread_too(base, peak):
+    """A disc with layers of 380 s and one of 960 s got no tower: everything over 60 s counted as equal."""
+    t = [base] * N; t[50] = peak; g = goal(t); f = [lt.felt(q, MAX_S) for q in g]
+    assert lt.steep(Z, [lt.felt(q, MAX_S) for q in t], SLOPE / 100)
+    assert all(a >= b - 1e-9 for a, b in zip(g, t)) and max(g) == pytest.approx(peak)
+    assert max(abs(math.log(a / b)) for a, b in zip(f, f[1:])) <= SLOPE / 100 * H + 1e-3
+
+
+def test_a_small_step_between_very_slow_layers_does_not_show():
+    f = lambda t: [lt.felt(q, MAX_S) for q in t]
+    assert not lt.steep(Z, f([380.0] * 50 + [420.0] * 50), SLOPE / 100) and lt.steep(Z, f([50.0] * 50 + [55.0] * 50), SLOPE / 100)
+
+
+def test_time_as_felt_and_back():
+    ts = [1.0, 30.0, 59.9, 60.0, 60.1, 110.0, 400.0, 5000.0]; f = [lt.felt(q, 60.0) for q in ts]
+    assert f[:4] == ts[:4] and f == sorted(f) and [lt.spent(q, 60.0, 5000.0) for q in f] == pytest.approx(ts)
+    assert lt.spent(1000.0, 60.0, 5000.0) == 5000.0 and lt.spent(f[-1], 60.0, 300.0) == 300.0
+
+
+@pytest.mark.parametrize("s, want", [(0.4, ["M400 P400"]), (12.0, ["M400 S12"]), (481.25, ["M400 S180", "M400 S180", "M400 S121", "M400 P250"])])
+def test_a_wait_in_the_printers_own_command(s, want):
+    assert lt.dwell(s) == want
+
+
+def test_the_wait_comes_before_the_tower_not_before_the_part():
+    """After 8 minutes above the tower the nozzle has oozed empty: the tower has to fill it, not the wall."""
+    la = dict(at_z=1.0, prev_z=1.0, debt=.8, xy=(5, 5), back=True, acc=None, feat=None, width=None, feed=None)
+    path = [("G1", 0, 0, None, None, 0), ("G1", 10, 0, None, None, .5), ("G1", 10, 10, None, None, .5)]
+    o, a, b = lt.block(la, False, path, .5, 5.0, 200.0); wait = [i for i, q in enumerate(o) if q.startswith("M400")]
+    assert [o[i] for i in wait] == ["M400 S180", "M400 S20"] and wait[-1] < a < b and not any("E" in q for q in o[:wait[0]] if q.startswith("G1"))
+
+
+def test_the_wait_on_the_slicers_tower_is_followed_by_its_outline():
+    lines = ["G1 X0 Y0 F9000"] + [f"G1 X{i} Y0 E.1 F3000" for i in range(1, 9)] + ["; WIPE_TOWER_END"]
+    la = dict(walls=[dict(a=0, b=9, feed=9000.0)], at_z=1.0)
+    (_, _, o), = lt.slowed(lines, la, 5.0, 30.0); i = o.index("M400 S30")
+    draws = [k for k, q in enumerate(o) if " E.1" in q]
+    assert len(draws) == 8 and draws[3] < i < draws[4] and o[-1] == "G1 F3000" and all("F300" in o[k] or "F" not in o[k] for k in draws)
+    e = [float(q.split("E")[1].split()[0]) for q in o if q.startswith("G1 E")]
+    assert e == [-.4, .4] and o[o.index("G1 E.4 F1800") + 1] == "G1 F300"
 
 
 @pytest.mark.parametrize("before, after", [(40.0, 6.0), (6.0, 40.0), (55.0, 3.0)])
@@ -355,13 +392,33 @@ def test_the_tower_finds_a_spot_between_the_parts(free, want):
         for x in range(10, 340, 10):
             if not free or abs(x + 5 - free[0]) > 25 or abs(y - free[1]) > 25:
                 lines += [f"G1 X{x} Y{y}", f"G1 X{x + 8} Y{y} E.3"]
-    place = lambda: lt.place([10, 10, 338, 310], cfg, 10, 10, 6, None, lines)
+    place = lambda: lt.place([10, 10, 338, 310], cfg, 10, 10, 6, lines)
     if want:
         c = place(); assert math.dist(c, want) < 20
         assert not [q for q in lt.taken(lines) if abs(q[0] * lt.SPOT + 1 - c[0]) < 14 and abs(q[1] * lt.SPOT + 1 - c[1]) < 14]
     else:
         with pytest.raises(lt.Unsuited, match="32 x 32 mm"):
             place()
+
+
+def test_the_tower_stays_off_the_printers_own_zones():
+    """The cutter corner of an X1C: beside the part first, and between the parts too."""
+    cfg = {"printable_area": "0x0,256x0,256x256,0x256", "bed_exclude_area": "0x0,18x0,18x28,0x28"}; box = [37, 5, 250, 30]
+    assert lt.place(box, {**cfg, "bed_exclude_area": ""}, 12, 12, 3, ["; CHANGE_LAYER"])[0] < 37
+    assert lt.place(box, cfg, 12, 12, 3, ["; CHANGE_LAYER"]) == (143.5, 45)
+    lines = ["; CHANGE_LAYER"] + [q for y in range(2, 256, 4) for x in range(2, 250, 10) if x > 20 or y > 24 for q in (f"G1 X{x} Y{y}", f"G1 X{x + 8} Y{y} E.3")]
+    assert lt.place([2, 2, 250, 254], {**cfg, "bed_exclude_area": ""}, 6, 6, 2, lines)
+    with pytest.raises(lt.Unsuited):
+        lt.place([2, 2, 250, 254], cfg, 6, 6, 2, lines)
+
+
+def test_where_parts_take_turns_the_time_is_no_goal_above_a_minute():
+    """A slicer's tower and parts with layers a hair apart (Precise Z height): above the limit the added seconds fed
+    themselves, 59 -> 60 s and twice the print time; a stronger smoothing must not bring that back."""
+    to, back = lt.scale(600, True)
+    assert to(300) == 60 and back(45, 300) == 45 and lt.scale(30, True)[0](45) == 30
+    to, back = lt.scale(600, False)
+    assert to(300) == 300 and back(300, 900) == 300
 
 
 def test_an_arc_takes_the_plate_it_bulges_over():
@@ -375,3 +432,15 @@ def test_a_part_once_begun_is_brought_all_the_way():
     tr = {"a": [(i, 0.0) for i in range(40)]}; on = {i: .2 for i in range(40)}
     add = lt.shares(z, tr, t, on, 3.0, 0.0, 60.0, True); now = [a + b for a, b in zip(t, add)]
     assert min(now[:39]) > 59.3
+
+
+def test_seconds_for_parts_that_take_turns_do_not_feed_themselves():
+    """One layer 90 s longer than the others: 0.1.4 before its release made 2 minutes between visits into 5 hours."""
+    z = sorted({round(.2 * k, 3) for k in range(1, 101)} | {round(.12 * k, 3) for k in range(1, 167)}); n = len(z)
+    big, small = {round(.2 * k, 3) for k in range(1, 101)}, {round(.12 * k, 3) for k in range(1, 167)}
+    t = [18.0 * (q in big) + 14.0 * (q in small) for q in z]; t[n // 2] += 90
+    tr = {"a": [(i, 0.0) for i, q in enumerate(z) if q in big and i], "b": [(i, 1.0) for i, q in enumerate(z) if q in small and i]}
+    add = lt.shares(z, tr, t, lt.rungs(z), 3.0, 0.0, 60.0, True); now = [a + b for a, b in zip(t, add)]
+    for q in tr.values():
+        w = [min(60.0, c) for *_, c in lt.rounds(q, now)]; assert max(abs(a - b) for a, b in zip(w, w[1:])) < 2
+        assert max(c for *_, c in lt.rounds(q, now)) < 2 * max(c for *_, c in lt.rounds(q, t))

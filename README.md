@@ -50,9 +50,9 @@ If another plugin runs after it, slicing stops with an error.
 
 - The print has a prime tower (several filaments): that one is used. Its outer wall prints slower where a layer is
   short of time, the purging stays as it is, and above the last filament change the tower goes on up.
-- No prime tower: the plugin builds one, printed at the end of a layer. Its shape, width and place come from
-  OrcaSlicer's Prime Tower settings (Multimaterial), even with the prime tower switched off; if that place is taken, it
-  stands beside the parts, and on a full plate in the nearest free spot between them. It has one wall and the sparse filling OrcaSlicer uses, only the first layer is solid. It is
+- No prime tower: the plugin builds one, printed at the end of a layer. It
+  stands beside the parts, and on a full plate in the nearest free spot between them; the zones the printer keeps for
+  itself stay free. Its shape and width come from OrcaSlicer's Prime Tower settings (Multimaterial), even with the prime tower switched off. It has one wall and the sparse filling OrcaSlicer uses, only the first layer is solid. It is
   no thing of beauty: it prints slower where a layer is short of time.
 - The tower ends with the last wall that needs it.
 - Where the slowest tower is not enough, the printer waits above it.
@@ -82,21 +82,38 @@ Nothing needs to be set. To change it: File -> Plugins -> Even Time -> Config.
 
 | Setting | Default | What it does |
 |---|---|---|
+| Smoothing | Normal | how much print time an even wall is worth: a slider from Light to Full that sets the two numbers below |
 | Steepest change | 3 %/mm | how much the layer time may change per millimetre of height; lower = softer and slower |
 | Level around a slow layer | 0 mm | on an even wall the layers so far above and below a single slow layer take as long as it does; 0 = the gradient begins at once |
-| Longest layer that counts | 60 s | longer layers count as this long and may stay visible |
+| Full effect up to | 60 s | the longer a layer takes beyond this, the less a step in its time shows, and the bigger a step is left; lower = less time added on slow prints |
 | Slowest tower speed | 5 mm/s | where a layer is short of time the tower prints slower, but no slower than this |
-| Pause above the tower | on | where the slowest tower is not enough; off = such layers stay shorter |
-| Distance to the part | 6 mm | only if the prime tower's own place on the plate is taken |
+| Pause above the tower | on | where the slowest tower is not enough, the printer waits above it and prints the tower after that; off = such layers stay shorter |
+| Distance to the part | 6 mm | how far beside the parts the plugin's own tower stands. OrcaSlicer's prime tower (several filaments) you move yourself |
+
+What the slider does to a disc of 7.7 hours, with layers of 6 to 9 minutes and one of 16 minutes on top of its floor:
+
+| Smoothing | Steepest change | Full effect up to | Print time | Biggest step between two layers |
+|---|---|---|---|---|
+| no plugin | | | 7 h 41 min | 576 s, more than double |
+| Normal | 3 %/mm | 60 s | 9 h 43 min | 9.6 % |
+| Strong | 3 %/mm | 120 s | 10 h 42 min | 4.8 % |
+| Very strong | 3 %/mm | 300 s | 12 h 51 min | 1.9 % |
+| Full | 3 %/mm | 600 s | 14 h 19 min | 0.9 % |
+
+Light (6 %/mm, 30 s) sees nothing to do on that disc. Where every layer takes less than a minute, Normal is Full already.
 
 ## Limits
 
 - It costs time and some filament: a 44 mm frame with a pyramid beside it went from 50 to 75 minutes.
+- Ironing makes single layers very slow, and their neighbours are slowed down with them: a small plate of 67 minutes took 210.
+  Light takes about a quarter off that; without ironing the same plate takes 96.
+- On a big part one slow layer costs a lot: a disc with layers of 6 to 9 minutes and a 16 minute layer on top of its floor went from
+  7.7 to 9.7 hours, with waits of up to 8 minutes. Move Smoothing towards Light, or remove the plugin where a line does not matter.
 - By object printing with more than one object, a prime tower with No sparse layers, and a plate without
   room for the tower stop the slicing with an error; it says how big a free spot the tower needs.
 - Bambu Lab printers only, with relative extrusion.
 - Parts with different layer heights on one plate take turns, so the time between two layers of every part is smoothed
-  on its own. That can double the print time of a small plate. Label objects has to be on, or no tower is built.
+  on its own, times above a minute not counted, whatever Smoothing says. That can double the print time of a small plate. Label objects has to be on, or no tower is built.
   With its own prime tower on, OrcaSlicer does not slice parts with different layer heights.
 - OrcaSlicer shows the print time it estimated before the plugin; the time in the G-code is the right one.
 - With three or more filaments in a layer only the one that goes on in the next layer is smoothed on its own.

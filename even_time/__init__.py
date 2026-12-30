@@ -1,14 +1,16 @@
 # /// script
 # requires-python = ">=3.12"
+# dependencies = ["numpy"]
 #
 # [tool.orcaslicer.plugin]
 # name = "Even Time"
 # description = "Smooths the layer-time graph of the whole slice with a sacrificial tower: its own beside the part, or the prime tower of a multi-filament print, continued to the top. Has to be the last plugin in the list."
 # author = "akaspin"
-# version = "0.1.3"
+# version = "0.1.4"
 # type = "slicing-pipeline"
 # ///
 """Even Time (slicing pipeline, psGCodePostProcess)."""
+import gc
 import importlib.util
 import json
 import os
@@ -47,6 +49,7 @@ _CONFIG_UI = """
   .hint { color: var(--orca-muted, #888); font-size: 12px; }
   input[type=number] { width: 96px; padding: 3px 6px; font: inherit; color: inherit;
          background: var(--orca-bg, #fff); border: 1px solid var(--orca-border, #ccc); border-radius: 4px; }
+  input[type=range] { width: 170px; margin: 0; vertical-align: middle; accent-color: var(--orca-accent, #009688); }
   input:disabled { opacity: .5; }
   .row > span:nth-child(2) { white-space: nowrap; }
   .row > span.checks { white-space: normal; display: flex; flex-direction: column; gap: 3px; }
@@ -60,24 +63,29 @@ _CONFIG_UI = """
   button.main { background: var(--orca-accent, #009688); color: var(--orca-accent-fg, #fff); border-color: transparent; }
   button:disabled { opacity: .45; cursor: default; }
 </style>
+<div class="row"><label for="power">Smoothing</label>
+  <span><input type="range" id="power" min="0" max="4" step="1"><span class="unit" id="power_name"></span></span>
+  <span class="hint" id="power_hint"></span></div>
+<details id="more"><summary>Set the gradient by hand</summary>
 <div class="row"><label for="slope">Steepest change</label>
   <span><input type="number" id="slope" min="0.5" max="50" step="0.5"><span class="unit">%/mm</span></span>
   <span class="hint">how much the layer time may change per millimetre of height. Lower = a longer, softer gradient and more time added; too high = soft bands on the walls</span></div>
 <div class="row"><label for="level">Level around a slow layer</label>
   <span><input type="number" id="level" min="0" max="1000" step="1"><span class="unit">mm</span></span>
   <span class="hint">the layers so far above and below a single slow layer (a bridge, a solid layer) on an even wall take as long as it does, the gradient begins after that; 0 = the gradient begins at once</span></div>
-<div class="row"><label for="max_s">Longest layer that counts</label>
+<div class="row"><label for="max_s">Full effect up to</label>
   <span><input type="number" id="max_s" min="5" max="600" step="5"><span class="unit">s</span></span>
-  <span class="hint">longer layers count as this long and stay visible as a line; lower = less time added next to slow layers</span></div>
+  <span class="hint">the longer a layer takes beyond this, the less a step in its time shows, and the bigger a step is left; lower = less time added on slow prints</span></div>
+</details>
 <div class="row"><label for="speed_min">Slowest tower speed</label>
   <span><input type="number" id="speed_min" min="2" max="500" step="1"><span class="unit">mm/s</span></span>
-  <span class="hint">short layers slow the tower down to this. The fastest speed, the shape, the filling and the place come from Orca's prime tower settings (Multimaterial), even with the prime tower off</span></div>
+  <span class="hint">short layers slow the tower down to this. The fastest speed, the shape and the filling come from Orca's prime tower settings (Multimaterial), even with the prime tower off</span></div>
 <div class="row"><label for="pause">Pause above the tower</label>
   <span><input type="checkbox" id="pause"></span>
   <span class="hint">where the slowest tower is not enough; off: such layers stay shorter</span></div>
 <div class="row"><label for="gap">Distance to the part</label>
   <span><input type="number" id="gap" min="2" max="100" step="1"><span class="unit">mm</span></span>
-  <span class="hint">only when the prime tower's own place on the plate is taken: how far beside the part the tower stands then</span></div>
+  <span class="hint">with one filament the tower stands so far beside the parts, or on the free spot between them if there is no room beside. With several, move Orca's own prime tower</span></div>
 <div class="bar">
   <button id="restore">Restore defaults</button>
   <button id="save" class="main" disabled>Save</button>
@@ -86,6 +94,19 @@ _CONFIG_UI = """
   var DEF = __DEFAULTS__;
   var $ = function (id) { return document.getElementById(id); };
   var KEYS = Object.keys(DEF), saved = {};
+  // the slider only fills in the two numbers below it: [name, steepest change, full effect up to]
+  var POWER = [["Light", 6, 30, "less time added, slow layers may stay visible"], ["Normal", 3, 60, "for most parts"],
+               ["Strong", 3, 120, "slow layers of big parts leave half the step, hours more on a print of many hours"],
+               ["Very strong", 3, 300, "a quarter of the step, about half as long again on a big part"],
+               ["Full", 3, 600, "every layer counts in full: the evenest wall, a big part can take twice as long"]];
+  function power() {
+    var k = POWER.findIndex(function (p) { return p[1] === parseFloat($("slope").value) && p[2] === parseFloat($("max_s").value); });
+    if (k >= 0) $("power").value = k;
+    $("power").style.opacity = k < 0 ? .5 : 1;
+    $("power_name").textContent = k < 0 ? "By hand" : POWER[k][0];
+    $("power_hint").textContent = k < 0 ? "the two numbers below are your own; move the slider to replace them" : POWER[k][3];
+    if (k < 0) $("more").open = true;
+  }
   function read() {
     var c = {};
     KEYS.forEach(function (k) {
@@ -97,7 +118,8 @@ _CONFIG_UI = """
   }
   function refresh() {
     var ctx = window.orca.getContext() || {}, ro = ctx.readOnly === true;
-    KEYS.forEach(function (k) { $(k).disabled = ro; });
+    KEYS.concat("power").forEach(function (k) { $(k).disabled = ro; });
+    power();
     $("save").disabled = ro || JSON.stringify(read()) === JSON.stringify(saved);
     $("restore").disabled = ro || (ctx.scope === "preset" && !ctx.hasPresetOverride);
   }
@@ -107,6 +129,10 @@ _CONFIG_UI = """
     saved = read();
     refresh();
   }
+  $("power").addEventListener("input", function () {
+    var p = POWER[+$("power").value];
+    $("slope").value = p[1]; $("max_s").value = p[2]; refresh();
+  });
   KEYS.forEach(function (k) { $(k).addEventListener("input", refresh); $(k).addEventListener("change", refresh); });
   $("save").addEventListener("click", function () { window.orca.saveConfig(read()); });
   $("restore").addEventListener("click", function () { window.orca.restoreDefaults(); });
@@ -239,6 +265,8 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
         if ctx.step != orca.slicing.Step.psGCodePostProcess or not ctx.gcode_path:
             return orca.ExecutionResult.success()
         old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        collects = gc.isenabled()
+        gc.disable()                            # it walks a million live objects again and again and finds nothing
         self._last = None
 
         def progress(p, text):
@@ -281,6 +309,8 @@ class EvenTime(orca.slicing.SlicingPipelineCapabilityBase):
                                                 "Even Time failed:\n" + traceback.format_exc())
         finally:
             sys.dont_write_bytecode = old
+            if collects:
+                gc.enable()
 
     def on_lifecycle_event(self, event, context):
         # SlicingJobComplete comes on the UI thread: a notification is safe there (not from the step)

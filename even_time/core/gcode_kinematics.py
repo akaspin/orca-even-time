@@ -40,6 +40,11 @@ import math
 import re
 from dataclasses import dataclass, field
 
+try:
+    from . import np_plan                         # scripts/lib as a package
+except ImportError:
+    import np_plan
+
 NUM = r"(-?\d*\.?\d+)"   # digit-after-dot: matches .5, -.4, 1.03, 0 (Bambu emits E.58284 w/o leading zero)
 _AX = {ax: re.compile(rf"\b{ax}{NUM}") for ax in ("X", "Y", "Z", "E", "F", "I", "J")}
 # all axis words of a motion line in one pass; the first occurrence wins, as in _get
@@ -175,45 +180,56 @@ def parse_segments(gcode: str, cfg: dict, default_width: float = 0.42) -> list[S
     vmax_xy = min(vmax_x, vmax_y)
 
     for li, line in enumerate(gcode.splitlines()):
-        if _LAYER_RE.match(line):
-            layer += 1
+        c = line[:1]
+        if c == ";":
+            if _LAYER_RE.match(line):
+                layer += 1
+                continue
+            m = _FEATURE_RE.match(line)
+            if m:
+                feature = m.group(1)
+                continue
+            mw = _WIDTH_RE.match(line)
+            if mw:
+                width_cur = float(mw.group(1))
             continue
-        m = _FEATURE_RE.match(line)
-        if m:
-            feature = m.group(1)
-            continue
-        mw = _WIDTH_RE.match(line)
-        if mw:
-            width_cur = float(mw.group(1))
-            continue
-        ms = _M204_S.match(line)
-        if ms:
-            accel_cur = float(ms.group(1))
-            continue
-        mfan = _M106_RE.match(line)
-        if mfan:
-            fan_cur = float(mfan.group(1)) / 255.0 * 100.0   # 0..255 → %
-            continue
-        if _M107_RE.match(line):
-            fan_cur = 0.0
-            continue
-        mt = _TEMP_RE.match(line)
-        if mt:
-            temp_cur = float(mt.group(1))
-            continue
-        mtool = _TOOL_RE.match(line)
-        if mtool:
-            t = int(mtool.group(1))
-            if t < 16:
-                tool_cur = t
-            continue
-        if line.startswith("M83"):
-            relative_e = True
-            continue
-        if line.startswith("M82"):
-            relative_e = False
-            e_prev = 0.0
-            continue
+        if c != "G":
+            m = _FEATURE_RE.match(line)
+            if m:
+                feature = m.group(1)
+                continue
+            mw = _WIDTH_RE.match(line)
+            if mw:
+                width_cur = float(mw.group(1))
+                continue
+            ms = _M204_S.match(line)
+            if ms:
+                accel_cur = float(ms.group(1))
+                continue
+            mfan = _M106_RE.match(line)
+            if mfan:
+                fan_cur = float(mfan.group(1)) / 255.0 * 100.0   # 0..255 → %
+                continue
+            if _M107_RE.match(line):
+                fan_cur = 0.0
+                continue
+            mt = _TEMP_RE.match(line)
+            if mt:
+                temp_cur = float(mt.group(1))
+                continue
+            mtool = _TOOL_RE.match(line)
+            if mtool:
+                t = int(mtool.group(1))
+                if t < 16:
+                    tool_cur = t
+                continue
+            if line.startswith("M83"):
+                relative_e = True
+                continue
+            if line.startswith("M82"):
+                relative_e = False
+                e_prev = 0.0
+                continue
         if not line.startswith(("G0 ", "G1 ", "G2 ", "G3 ")):
             continue
 
@@ -297,6 +313,8 @@ def plan(segs: list[Seg], cfg: dict, jerk: tuple | None = None) -> None:
     n = len(segs)
     if n == 0:
         return
+    if n > 500:                                      # below that the arrays cost more than they save
+        return np_plan.plan_all(segs, jerk)
     # junction speeds between consecutive segments (n-1 junctions), plus 0 at ends
     junc = [0.0] * (n + 1)
     for k in range(1, n):

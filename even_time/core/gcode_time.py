@@ -16,6 +16,13 @@ from __future__ import annotations
 import math
 import re
 
+import numpy as np
+
+try:
+    from . import np_plan                         # scripts/lib as a package
+except ImportError:
+    import np_plan
+
 _WORD = re.compile(r"([A-Z])(-?\d*\.?\d+)")
 _ARC_DEVIATION = 0.0125        # mm, chords of an arc on a printer without smooth arcs
 _HEATED_CHAMBER_S, _LEVELING_S = 720.0, 260.0
@@ -37,7 +44,9 @@ def _num(cfg, key, default=0.0):
 
 class _Planner:
     def __init__(self, cfg, n_lines):
-        self.t = [0.0] * n_lines
+        self.extra = []
+        self.last = []
+        self.n = 0
         self.speed = [_num(cfg, f"machine_max_speed_{a}") or math.inf for a in "xyze"]
         self.accel = [_num(cfg, f"machine_max_acceleration_{a}") or math.inf for a in "xyze"]
         self.jerk = [_num(cfg, f"machine_max_jerk_{a}", j) for a, j in (("x", 9.0), ("y", 9.0), ("z", 3.0), ("e", 2.5))]
@@ -97,7 +106,7 @@ class _Planner:
         ve = v * de / dist * self.flow
         jx, jy, jz, je = self.jerk
         blocks = self.blocks
-        has_prev = bool(blocks) and prev is not None and prev[1] > 0.0001
+        has_prev = self.n > 0 and prev is not None and prev[1] > 0.0001
         unit = None
         if self.jd > 0.0:
             n = math.sqrt(dx * dx + dy * dy + dz * dz + de * de)
@@ -139,7 +148,8 @@ class _Planner:
                 if prev[3] > vmax * 0.99 and safe > vmax * 0.99:
                     vmax = safe
         allowed = math.sqrt(safe * safe + 2.0 * a * dist)
-        blocks.append([li, dist, a, v, min(vmax, allowed), vmax, v <= allowed, safe])
+        blocks.append((li, dist, a, v, vmax, v <= allowed, safe))
+        self.n += 1
         self.prev = (dout, v, ve, safe, unit)
 
     def _deviation(self, prev, unit, a, v, dist):
@@ -165,41 +175,19 @@ class _Planner:
 
     def stop(self, li, extra=0.0):
         """The planner runs dry (a dwell, G92, a filament change): the next move starts from a stop."""
-        self.t[li] += extra
-        if len(self.blocks) >= 2:
-            self.flush()
+        if extra:
+            self.extra.append((li, extra))
+        if self.n >= 2:
+            self.last.append(len(self.blocks) - 1)
+            self.n = 0
 
     def tool_change(self, li, extra):
-        self.blocks.append([li, 0.0, 1.0, 0.0, 0.0, 0.0, True, 0.0])
+        self.blocks.append((li, 0.0, 1.0, 0.0, 0.0, True, 0.0))
+        self.n += 1
         self.stop(li, extra)
 
-    def flush(self):
-        bl, t, sqrt = self.blocks, self.t, math.sqrt
-        for i in range(len(bl) - 1, 0, -1):
-            b = bl[i - 1]
-            if b[6]:
-                b[4] = b[5]
-            else:
-                b[4] = min(b[5], sqrt(bl[i][4] ** 2 + 2.0 * b[2] * b[1]))
-        for i in range(len(bl) - 1):
-            b, n = bl[i], bl[i + 1]
-            if not b[6] and b[4] < n[4]:
-                n[4] = min(n[4], sqrt(b[4] ** 2 + 2.0 * b[2] * b[1]))
-        last = len(bl) - 1
-        for i, (li, dist, a, v, v0, _, _, safe) in enumerate(bl):
-            if dist <= 0.0:
-                continue
-            v1 = bl[i + 1][4] if i < last else safe
-            d0, d1 = max(0.0, (v * v - v0 * v0) / (2.0 * a)), max(0.0, (v * v - v1 * v1) / (2.0 * a))
-            if d0 + d1 > dist:                   # no cruise
-                d0 = min(max((2.0 * a * dist - v0 * v0 + v1 * v1) / (4.0 * a), 0.0), dist)
-                d1 = dist - d0
-                v = sqrt(v0 * v0 + 2.0 * a * d0)
-                t[li] += (v - v0) / a + (v - sqrt(max(0.0, v * v - 2.0 * a * d1))) / a
-            else:
-                t[li] += (sqrt(v0 * v0 + 2.0 * a * d0) - v0) / a + (dist - d0 - d1) / v + \
-                         (v - sqrt(max(0.0, v * v - 2.0 * a * d1))) / a
-        self.blocks = []
+
+MEMO = True                                      # line_times takes `memo` (another plugin may have brought an older copy)
 
 
 def _arc(p, li, cmd, w, x, y, z, nx, ny, nz, de, feed, bbl, marlin2):
@@ -238,12 +226,14 @@ def _arc(p, li, cmd, w, x, y, z, nx, ny, nz, de, feed, bbl, marlin2):
         qx, qy = tx, ty
 
 
-def line_times(gcode: str, cfg: dict) -> list[float] | None:
+def line_times(gcode: str, cfg: dict, memo=None) -> list[float] | None:
+    """Seconds per line, None for a firmware this does not know. memo: a dict kept between calls on versions of one file:
+    only the pieces (from one `; FEATURE:` to the next) that changed, or are entered otherwise, are read again."""
     flavor = str(cfg.get("gcode_flavor", "marlin"))
     if flavor not in ("marlin", "marlin2"):
         return None
-    lines = gcode.splitlines()
-    p = _Planner(cfg, len(lines))
+    memo = {} if memo is None else memo
+    p = _Planner(cfg, 0)
     model = f"{cfg.get('printer_model', '')} {cfg.get('printer_settings_id', '')}"
     bbl = "Bambu" in model or "BBL" in model
     n_ext = max(1, len(_list(cfg, "nozzle_diameter")))
@@ -258,132 +248,162 @@ def line_times(gcode: str, cfg: dict) -> list[float] | None:
     feed = 0.0
     rel = rel_e = wiping = ended = leveled = level_on = False
 
-    for li, ln in enumerate(lines):
-        c = ln[:1]
-        if c == ";":
-            if ln.startswith("; WIPE_START") or ln.startswith(";WIPE_START"):
-                wiping = True
-            elif ln.startswith("; WIPE_END") or ln.startswith(";WIPE_END"):
-                wiping = False
-            elif ln.startswith("; MACHINE_END_GCODE_START"):
-                ended = True
-            elif ln.startswith(("; COLOR_CHANGE", "; PAUSE_PRINTING", ";COLOR_CHANGE", ";PAUSE_PRINT")):
-                p.stop(li)
-            if not ln.startswith(";VG1 "):       # a move of the printer's own macro, timed only
-                continue
-            ln, c = ln[2:], "G"
-        elif c in " \t":
-            ln = ln.lstrip()
-            c = ln[:1]
-        if c == "G":
-            code = ln.split(";", 1)[0]
-            cmd, _, args = code.partition(" ")
-            cmd = cmd.rstrip()
-            if cmd in ("G1", "G0", "G2", "G3"):
-                w = dict(reversed(_WORD.findall(args)))
-                to = pos[:]
-                for k, ax in enumerate("XYZE"):
-                    if ax in w:
-                        v = float(w[ax])
-                        to[k] = pos[k] + v if rel or (k == 3 and rel_e) else org[k] + v
-                if "F" in w:
-                    feed = float(w["F"]) / 60.0
-                dx, dy, dz, de = to[0] - pos[0], to[1] - pos[1], to[2] - pos[2], to[3] - pos[3]
-                if cmd in ("G2", "G3"):
-                    _arc(p, li, cmd, {k: float(v) for k, v in w.items()}, *pos[:3], *to[:3], de, feed, bbl, p.jd > 0.0)
-                elif dx or dy or dz or de:
-                    moves = dx or dy or dz
-                    p.move(li, dx, dy, dz, de, feed,
-                           not wiping and bool(moves) and (de <= 0.0 or not (dx or dy)))
-                pos = to
-            elif cmd == "G4" or cmd == "G29":
-                if cmd == "G4":
-                    w = dict(_WORD.findall(args))
-                    p.stop(li, float(w["S"]) if "S" in w else float(w.get("P", 0.0)) / 1000.0)
-                elif not leveled and (not bbl or level_on):
-                    p.stop(li, _LEVELING_S)
-                    leveled = True
-            elif cmd == "G28":
-                named = [a for a in "XYZ" if a in args.upper()]
-                to = [org[k] if k < 3 and (not named or "XYZ"[k] in named) else pos[k] for k in range(4)]
-                p.move(li, to[0] - pos[0], to[1] - pos[1], to[2] - pos[2], 0.0, feed, True)
-                pos = to
-            elif cmd == "G90":
-                rel = False
-            elif cmd == "G91":
-                rel = True
-            elif cmd == "G92":
-                w = dict(_WORD.findall(args))
-                for k, ax in enumerate("XYZ"):
-                    if ax in w:
-                        org[k] = pos[k] - float(w[ax])
-                if "E" in w:
-                    pos[3] = float(w["E"])
-                else:
-                    p.stop(li)
-                    if not w:
-                        org = pos[:]
-        elif c == "M":
-            code = ln.split(";", 1)[0]
-            cmd, _, args = code.partition(" ")
-            cmd = cmd.rstrip()
-            if cmd == "M83":
-                rel_e = True
-            elif cmd == "M82":
-                rel_e = False
-            elif cmd == "M1":
-                p.stop(li)
-            elif cmd in ("M204", "M205", "M201", "M203", "M221", "M400", "M191", "M622", "M1020"):
-                w = {k: float(v) for k, v in _WORD.findall(args)}
-                if cmd == "M204":
-                    def lim(v, top):
-                        return min(v, top) if top else v
-                    if "S" in w:
-                        p.acc, p.travel_acc = lim(w["S"], p.max_acc), lim(w["S"], p.max_travel)
-                        if "T" in w:
-                            p.retract_acc = lim(w["T"], p.max_retract)
-                    else:
-                        if "P" in w: p.acc = lim(w["P"], p.max_acc)
-                        if "R" in w: p.retract_acc = lim(w["R"], p.max_retract)
-                        if "T" in w: p.travel_acc = lim(w["T"], p.max_travel)
-                elif cmd == "M205":
-                    if "X" in w: p.jerk[0] = p.jerk[1] = w["X"]
-                    for k, ax in ((1, "Y"), (2, "Z"), (3, "E")):
-                        if ax in w: p.jerk[k] = w[ax]
-                    if "S" in w: p.min_feed = w["S"]
-                    if "T" in w: p.min_travel = w["T"]
-                    if "J" in w and flavor == "marlin2": p.jd = w["J"]
-                elif cmd in ("M201", "M203"):
-                    for k, ax in enumerate("XYZE"):
-                        if ax in w:
-                            (p.accel if cmd == "M201" else p.speed)[k] = w[ax]
-                elif cmd == "M221":
-                    if "S" in w and "T" not in w:
-                        p.flow = w["S"] * 0.01
-                elif cmd == "M400":
-                    if ("S" in w or "P" in w) and not ended:
-                        p.stop(li, w["S"] if "S" in w else w["P"] / 1000.0)
-                elif cmd == "M191":
-                    if w.get("S", 0.0) > 40.0:
-                        p.stop(li, _HEATED_CHAMBER_S)
-                elif cmd == "M622":
-                    level_on = level_on or w.get("J") == 1.0
-            elif cmd == "M623":
-                level_on = False
-            if cmd != "M1020":
-                continue
-            c = "T"
-            ln = f"T{int(w['S'])}" if "S" in w else ""
-        if c == "T":
-            m = re.match(r"T(\d+)", ln)
-            f = int(m.group(1)) if m else -1
-            if not 0 <= f < n_fil or (ext is not None and loaded.get(ext) == f):
-                continue
-            e = min(max(fmap[f], 0), n_ext - 1) if f < len(fmap) else 0
-            extra = t_tool if ext is not None and e != ext else 0.0
-            if loaded.get(e) != f:
-                extra += t_load + (t_unload if e in loaded else 0.0)
-            loaded[e], ext = f, e
-            p.tool_change(li, extra)
-    p.flush()
-    return p.t
+    parts, n_all = [], 0
+    for k, piece in enumerate(gcode.split("\n; FEATURE:")):
+        state = (tuple(pos), tuple(org), feed, rel, rel_e, wiping, ended, leveled, level_on, ext, tuple(loaded.items()),
+                 tuple(p.speed), tuple(p.accel), tuple(p.jerk), p.jd, p.acc, p.retract_acc, p.travel_acc, p.flow,
+                 p.min_feed, p.min_travel, p.prev, min(p.n, 2))
+        got = memo.get((state, piece))
+        if got is None:
+            lines = (piece if k == 0 else "; FEATURE:" + piece).splitlines()
+            p.blocks, p.last, p.extra = [], [], []
+            for li, ln in enumerate(lines):
+                c = ln[:1]
+                if c == ";":
+                    if ln.startswith("; WIPE_START") or ln.startswith(";WIPE_START"):
+                        wiping = True
+                    elif ln.startswith("; WIPE_END") or ln.startswith(";WIPE_END"):
+                        wiping = False
+                    elif ln.startswith("; MACHINE_END_GCODE_START"):
+                        ended = True
+                    elif ln.startswith(("; COLOR_CHANGE", "; PAUSE_PRINTING", ";COLOR_CHANGE", ";PAUSE_PRINT")):
+                        p.stop(li)
+                    if not ln.startswith(";VG1 "):       # a move of the printer's own macro, timed only
+                        continue
+                    ln, c = ln[2:], "G"
+                elif c in " \t":
+                    ln = ln.lstrip()
+                    c = ln[:1]
+                if c == "G":
+                    code = ln.split(";", 1)[0]
+                    cmd, _, args = code.partition(" ")
+                    cmd = cmd.rstrip()
+                    if cmd in ("G1", "G0", "G2", "G3"):
+                        w = dict(reversed(_WORD.findall(args)))
+                        to = pos[:]
+                        for k, ax in enumerate("XYZE"):
+                            if ax in w:
+                                v = float(w[ax])
+                                to[k] = pos[k] + v if rel or (k == 3 and rel_e) else org[k] + v
+                        if "F" in w:
+                            feed = float(w["F"]) / 60.0
+                        dx, dy, dz, de = to[0] - pos[0], to[1] - pos[1], to[2] - pos[2], to[3] - pos[3]
+                        if cmd in ("G2", "G3"):
+                            _arc(p, li, cmd, {k: float(v) for k, v in w.items()}, *pos[:3], *to[:3], de, feed, bbl, p.jd > 0.0)
+                        elif dx or dy or dz or de:
+                            moves = dx or dy or dz
+                            p.move(li, dx, dy, dz, de, feed,
+                                   not wiping and bool(moves) and (de <= 0.0 or not (dx or dy)))
+                        pos = to
+                    elif cmd == "G4" or cmd == "G29":
+                        if cmd == "G4":
+                            w = dict(_WORD.findall(args))
+                            p.stop(li, float(w["S"]) if "S" in w else float(w.get("P", 0.0)) / 1000.0)
+                        elif not leveled and (not bbl or level_on):
+                            p.stop(li, _LEVELING_S)
+                            leveled = True
+                    elif cmd == "G28":
+                        named = [a for a in "XYZ" if a in args.upper()]
+                        to = [org[k] if k < 3 and (not named or "XYZ"[k] in named) else pos[k] for k in range(4)]
+                        p.move(li, to[0] - pos[0], to[1] - pos[1], to[2] - pos[2], 0.0, feed, True)
+                        pos = to
+                    elif cmd == "G90":
+                        rel = False
+                    elif cmd == "G91":
+                        rel = True
+                    elif cmd == "G92":
+                        w = dict(_WORD.findall(args))
+                        for k, ax in enumerate("XYZ"):
+                            if ax in w:
+                                org[k] = pos[k] - float(w[ax])
+                        if "E" in w:
+                            pos[3] = float(w["E"])
+                        else:
+                            p.stop(li)
+                            if not w:
+                                org = pos[:]
+                elif c == "M":
+                    code = ln.split(";", 1)[0]
+                    cmd, _, args = code.partition(" ")
+                    cmd = cmd.rstrip()
+                    if cmd == "M83":
+                        rel_e = True
+                    elif cmd == "M82":
+                        rel_e = False
+                    elif cmd == "M1":
+                        p.stop(li)
+                    elif cmd in ("M204", "M205", "M201", "M203", "M221", "M400", "M191", "M622", "M1020"):
+                        w = {k: float(v) for k, v in _WORD.findall(args)}
+                        if cmd == "M204":
+                            def lim(v, top):
+                                return min(v, top) if top else v
+                            if "S" in w:
+                                p.acc, p.travel_acc = lim(w["S"], p.max_acc), lim(w["S"], p.max_travel)
+                                if "T" in w:
+                                    p.retract_acc = lim(w["T"], p.max_retract)
+                            else:
+                                if "P" in w: p.acc = lim(w["P"], p.max_acc)
+                                if "R" in w: p.retract_acc = lim(w["R"], p.max_retract)
+                                if "T" in w: p.travel_acc = lim(w["T"], p.max_travel)
+                        elif cmd == "M205":
+                            if "X" in w: p.jerk[0] = p.jerk[1] = w["X"]
+                            for k, ax in ((1, "Y"), (2, "Z"), (3, "E")):
+                                if ax in w: p.jerk[k] = w[ax]
+                            if "S" in w: p.min_feed = w["S"]
+                            if "T" in w: p.min_travel = w["T"]
+                            if "J" in w and flavor == "marlin2": p.jd = w["J"]
+                        elif cmd in ("M201", "M203"):
+                            for k, ax in enumerate("XYZE"):
+                                if ax in w:
+                                    (p.accel if cmd == "M201" else p.speed)[k] = w[ax]
+                        elif cmd == "M221":
+                            if "S" in w and "T" not in w:
+                                p.flow = w["S"] * 0.01
+                        elif cmd == "M400":
+                            if ("S" in w or "P" in w) and not ended:
+                                p.stop(li, w["S"] if "S" in w else w["P"] / 1000.0)
+                        elif cmd == "M191":
+                            if w.get("S", 0.0) > 40.0:
+                                p.stop(li, _HEATED_CHAMBER_S)
+                        elif cmd == "M622":
+                            level_on = level_on or w.get("J") == 1.0
+                    elif cmd == "M623":
+                        level_on = False
+                    if cmd != "M1020":
+                        continue
+                    c = "T"
+                    ln = f"T{int(w['S'])}" if "S" in w else ""
+                if c == "T":
+                    m = re.match(r"T(\d+)", ln)
+                    f = int(m.group(1)) if m else -1
+                    if not 0 <= f < n_fil or (ext is not None and loaded.get(ext) == f):
+                        continue
+                    e = min(max(fmap[f], 0), n_ext - 1) if f < len(fmap) else 0
+                    extra = t_tool if ext is not None and e != ext else 0.0
+                    if loaded.get(e) != f:
+                        extra += t_load + (t_unload if e in loaded else 0.0)
+                    loaded[e], ext = f, e
+                    p.tool_change(li, extra)
+            bl = np.array(p.blocks, float).reshape(-1, 7)
+            got = memo[state, piece] = (len(lines), bl, p.last, p.extra,
+                                        (pos, org, feed, rel, rel_e, wiping, ended, leveled, level_on, ext, dict(loaded)),
+                                        (p.speed[:], p.accel[:], p.jerk[:], p.jd, p.acc, p.retract_acc, p.travel_acc, p.flow,
+                                         p.min_feed, p.min_travel, p.prev, min(p.n, 2)))
+        else:
+            pos, org, feed, rel, rel_e, wiping, ended, leveled, level_on, ext, loaded = got[4]
+            pos, org, loaded = pos[:], org[:], dict(loaded)
+            p.speed, p.accel, p.jerk, p.jd, p.acc, p.retract_acc, p.travel_acc, p.flow, p.min_feed, p.min_travel, p.prev, p.n = got[5]
+            p.speed, p.accel, p.jerk = p.speed[:], p.accel[:], p.jerk[:]
+        parts.append((n_all, got)); n_all += got[0]
+    bl = np.concatenate([g[1] for _, g in parts])
+    if not len(bl):
+        return [0.0] * n_all
+    li = np.concatenate([g[1][:, 0].astype(np.int64) + o for o, g in parts])
+    last, at = np.zeros(len(bl), bool), 0
+    for _, g in parts:
+        for i in g[2]:
+            last[at + i] = True
+        at += len(g[1])
+    last[-1] = True
+    return np_plan.orca_times(n_all, li, bl[:, 1], bl[:, 2], bl[:, 3], bl[:, 4], bl[:, 5] > 0, bl[:, 6], last,
+                              [(o + i, x) for o, g in parts for i, x in g[3]])

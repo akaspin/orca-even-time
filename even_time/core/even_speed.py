@@ -29,14 +29,18 @@ import operator
 import re
 import statistics
 
+import numpy as np
+
 try:
     from . import gcode_kinematics as gk          # scripts/lib as a package
     from . import gcode_settings as gs
     from . import gcode_time as gt
+    from . import np_plan
 except ImportError:                               # plugin wheel: core/ on sys.path
     import gcode_kinematics as gk
     import gcode_settings as gs
     import gcode_time as gt
+    import np_plan
 
 CLASSES = {"outer wall": "outer", "inner wall": "inner"}
 BAND_MM = 10.0
@@ -828,7 +832,10 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
     a = max(ACCEL_MIN, min(a_top, math.floor(dq_max / xs / ACCEL_STEP) * ACCEL_STEP))
     if accel:
         a = accel
-    ro, ri = _runs(outer), _runs(inner)
+    Ro, Ri = (np_plan.Runs(_runs(x)) if x else None for x in (outer, inner))
+    for R in (Ro, Ri):
+        if R:
+            R.first = int(R.layer.min())
     a_in = _num(cfg, "inner_wall_acceleration") or _num(cfg, "default_acceleration") or a
     wall_base: dict = {}
     for s in outer + inner:
@@ -841,19 +848,22 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
             return memo[v]
         note(f"walls {v:g} mm/s")
         lt = {la: 0.0 for la in wall_base}
-        o_new, ramp, length = [], 0.0, 0.0
-        for runs, acc, is_outer in ((ro, a, True), (ri, a_in, False)):
-            for r in runs:
-                c = [_seg(s, v_target=min(s.v_target, v), accel=acc) for s in r]
-                gk.plan(c, cfg, jerk)
-                for x in c:
-                    lt[x.layer] += x.seg_time
-                    if is_outer:
-                        o_new.append(x)
-                        ramp += min(x.length, (2 * x.v_peak ** 2 - x.v_enter ** 2 - x.v_exit ** 2) / (2 * acc))
-                        length += x.length
-        m = {"cv": _wcv((x.v_peak, x.length) for x in _steady(o_new, {x.layer: v for x in o_new})), "ramp": ramp / length * 100 if length else 0.0,
-             "wall_s": sum(lt.values()), "lt": lt}
+        cvv, ramp, length = 0.0, 0.0, 0.0
+        for R, acc, is_outer in ((Ro, a, True), (Ri, a_in, False)):
+            if not R:
+                continue
+            en, ex, pk, tm = R.plan(v, acc, jerk)
+            for la, x in enumerate(np.bincount(R.layer - R.first, tm).tolist()):
+                if la + R.first in lt:
+                    lt[la + R.first] += x
+            if is_outer:
+                ramp = float(np.minimum(R.length, (2 * pk ** 2 - en ** 2 - ex ** 2) / (2 * acc)).sum())
+                length = float(R.length.sum())
+                keep = (np.minimum(R.v_target, v) >= SLOWED * v) & (R.length > 0)       # _wcv of _steady
+                w, q = R.length[keep], pk[keep]
+                mean = float((q * w).sum() / w.sum()) if w.size else 0.0
+                cvv = math.sqrt(float((w * (q - mean) ** 2).sum() / w.sum())) / mean * 100 if mean else 0.0
+        m = {"cv": cvv, "ramp": ramp / length * 100 if length else 0.0, "wall_s": sum(lt.values()), "lt": lt}
         memo[v] = m
         return m
 
@@ -895,18 +905,13 @@ def _accel_for(segs, v, cfg, budget_s, note=_quiet):
     only when it saves at least two steps. The planner is re-run on the wall runs alone (their
     joins to other lines are not planned): an estimate."""
     cur = statistics.median(s.accel for s in segs)
-    runs = _runs(segs)
+    R = np_plan.Runs(_runs(segs))
     jerk = gk.jerk_of(cfg)
 
     def sim(acc):
         note(f"outer wall acceleration {acc:g}")
-        vp, t = [], 0.0
-        for r in runs:
-            c = [_seg(s, v_target=min(s.v_target, v), accel=acc) for s in r]
-            gk.plan(c, cfg, jerk)
-            vp += [x.v_peak for x in c]
-            t += sum(x.seg_time for x in c)
-        return _cv(vp), t
+        _, _, pk, tm = R.plan(v, acc, jerk)
+        return float(pk.std() / pk.mean() * 100) if pk.size > 1 else 0.0, float(tm.sum())
 
     cv0, t0 = sim(cur)
     out = {"current": cur, "speed": v, "cv": round(cv0, 1), "suggest": None}
@@ -1224,10 +1229,10 @@ def _secs(t: str) -> float:
     return sum(float(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([dhms])", t))
 
 
-def _times(gcode: str, cfg: dict, kin: dict) -> tuple[list[float], bool]:
+def _times(gcode: str, cfg: dict, kin: dict, memo=None) -> tuple[list[float], bool]:
     """Seconds per line as Orca estimates them; (.., False) - by the wall model, for a firmware
     gcode_time does not know."""
-    t = gt.line_times(gcode, cfg)
+    t = gt.line_times(gcode, cfg, memo) if hasattr(gt, "MEMO") else gt.line_times(gcode, cfg)
     if t is not None:
         return t, True
     t = [0.0] * (gcode.count("\n") + 2)
