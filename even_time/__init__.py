@@ -6,7 +6,7 @@
 # name = "Even Time"
 # description = "Smooths the layer-time graph of the whole slice with a sacrificial tower: its own beside the part, or the prime tower of a multi-filament print, continued to the top. Has to be the last plugin in the list."
 # author = "akaspin"
-# version = "0.1.6"
+# version = "0.1.7"
 # type = "slicing-pipeline"
 # ///
 """Even Time (slicing pipeline, psGCodePostProcess)."""
@@ -62,6 +62,9 @@ _CONFIG_UI = """
            background: var(--orca-bg, #eee); color: inherit; cursor: pointer; }
   button.main { background: var(--orca-accent, #009688); color: var(--orca-accent-fg, #fff); border-color: transparent; }
   button:disabled { opacity: .45; cursor: default; }
+  input.bad { border-color: #c62828; }
+  #note { margin-right: auto; align-self: center; }
+  #note.bad { color: #c62828; }
 </style>
 <div class="row"><label for="power">Smoothing</label>
   <span><input type="range" id="power" min="0" max="4" step="1"><span class="unit" id="power_name"></span></span>
@@ -90,6 +93,7 @@ _CONFIG_UI = """
   <span><input type="number" id="gap" min="2" max="100" step="1"><span class="unit">mm</span></span>
   <span class="hint">with one filament the tower stands so far beside the parts, or on the free spot between them if there is no room beside. With several, move Orca's own prime tower</span></div>
 <div class="bar">
+  <span id="note" class="hint" role="status"></span>
   <button id="restore">Restore defaults</button>
   <button id="save" class="main" disabled>Save</button>
 </div>
@@ -119,11 +123,39 @@ _CONFIG_UI = """
     });
     return c;
   }
+  // A decimal comma: WebKit drops it from a number field, and 0,35 became 35.
+  function comma(e, t) {
+    if (e.target.type !== "number" || t.indexOf(",") < 0) return;
+    e.preventDefault();
+    document.execCommand("insertText", false, t.trim().replace(",", "."));
+  }
+  document.addEventListener("keydown", function (e) { if (!e.metaKey && !e.ctrlKey) comma(e, e.key); });
+  document.addEventListener("paste", function (e) { comma(e, e.clipboardData.getData("text/plain")); });
+  // Save is off for a reason, and the page says which.
+  var justSaved = false;
+  function fault() {
+    var text = "";
+    document.querySelectorAll("input[type=number]").forEach(function (e) {
+      var v = e.validity, own = e.min === "-1" && e.value < 0 && e.value > -1;
+      var bad = !e.disabled && (v.badInput || v.rangeUnderflow || v.rangeOverflow || own || e.value === "");
+      e.classList.toggle("bad", bad);
+      if (bad && !text) text = document.querySelector("label[for=" + (e.id === "speed_max" ? "speed_min" : e.id) + "]").textContent + ": " +
+        (e.min === "-1" ? "-1, or 0" : e.min) + " to " + e.max;
+    });
+    return text;
+  }
+  function note(ro, dirty) {
+    var f = ro ? "" : fault(), n = document.getElementById("note");
+    if (dirty) justSaved = false;
+    n.className = f ? "hint bad" : "hint";
+    n.textContent = ro ? "These settings are read-only" : f || (dirty ? "Not saved yet" : justSaved ? "Saved" : "Nothing changed");
+    document.getElementById("save").disabled = ro || !!f || !dirty;
+  }
   function refresh() {
     var ctx = window.orca.getContext() || {}, ro = ctx.readOnly === true;
     KEYS.concat("power").forEach(function (k) { $(k).disabled = ro; });
     power();
-    $("save").disabled = ro || JSON.stringify(read()) === JSON.stringify(saved);
+    note(ro, JSON.stringify(read()) !== JSON.stringify(saved));
     $("restore").disabled = ro || (ctx.scope === "preset" && !ctx.hasPresetOverride);
   }
   function show(cfg) {
@@ -137,7 +169,7 @@ _CONFIG_UI = """
     $("slope").value = p[1]; $("max_s").value = p[2]; refresh();
   });
   KEYS.forEach(function (k) { $(k).addEventListener("input", refresh); $(k).addEventListener("change", refresh); });
-  $("save").addEventListener("click", function () { window.orca.saveConfig(read()); });
+  $("save").addEventListener("click", function () { var c = read(); justSaved = true; window.orca.saveConfig(c); });
   $("restore").addEventListener("click", function () { window.orca.restoreDefaults(); });
   window.orca.onConfig(show);
 </script>
