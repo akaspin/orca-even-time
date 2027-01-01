@@ -81,23 +81,26 @@ Nothing needs to be set. To change it: File -> Plugins -> Even Time -> Config.
 
 ![Settings](docs/img/et-settings.png)
 
-| Setting | Default | What it does |
+The names in the settings window open the same pictures.
+
+| Setting | Default | What it is |
 |---|---|---|
-| Smoothing | Normal | how much print time an even wall is worth: a slider from Light to Full that sets the two numbers below |
-| Steepest change | 3 %/mm | how much the layer time may change per millimetre of height; lower = softer and slower |
-| Level around a slow layer | 0 mm | on an even wall the layers so far above and below a single slow layer take as long as it does; 0 = the gradient begins at once |
-| Full effect up to | 60 s | the longer a layer takes beyond this, the less a step in its time shows, and the bigger a step is left; lower = less time added on slow prints |
-| Slowest tower speed | 5 mm/s | where a layer is short of time the tower prints slower, but no slower than this |
-| Pause above the tower | on | where the slowest tower is not enough, the printer waits above it and prints the tower after that; off = such layers stay shorter |
-| Slow potentially inside details first | off | walls inside recesses take the time before the tower does, see below |
-| Distance to the part | 6 mm | how far beside the parts the plugin's own tower stands. OrcaSlicer's prime tower (several filaments) you move yourself |
+| [Smoothing](#smoothing) | Normal | how much print time an even wall is worth |
+| [Steepest change](#steepest-change) | 3 %/mm | how fast the layer time may change with height |
+| [Level around a slow layer](#level-around-a-slow-layer) | 0 mm | how long the time stays level around a slow layer |
+| [Full effect up to](#full-effect-up-to) | 60 s | how much long layers count |
+| [Slowest tower speed](#slowest-tower-speed) | 5 mm/s | how slow the tower may print |
+| [Pause above the tower](#pause-above-the-tower) | on | a wait where the slowest tower is not enough |
+| [Slow potentially inside details first](#slow-potentially-inside-details-first) | off | walls inside recesses take the time before the tower does |
+| [Distance to the part](#distance-to-the-part) | 6 mm | how far beside the parts the tower stands |
 
-### Potentially inside details
+The graphs show the time of every layer but the first of a small ABS part on a Bambu Lab H2D; the minutes are the whole print.
 
-With this box ticked the walls and floors inside pockets, holes and boxes give the time first: where a layer is short, they slow
-down, to 10 mm/s at the least, and the tower takes only what is left. The inner walls that back the outside are not touched. The
-insides may get visible bands instead, and the plugin cannot tell the bottom of a pocket from the bottom of a vase, so the box is off by
-default. The disc below, Smoothing at Normal: 9 h 31 min instead of 9 h 43 min, no tower and no waiting (it had waits of up to 8 minutes).
+### Smoothing
+
+A slider from Light to Full that sets the two numbers below it, Steepest change and Full effect up to. The part is a 120 x 90 mm slab: its solid layers take minutes, the sparse ones 20 seconds.
+
+![Smoothing](docs/img/settings/smoothing.png)
 
 What the slider does to a disc of 7.7 hours, with layers of 6 to 9 minutes and one of 16 minutes on top of its floor:
 
@@ -111,8 +114,55 @@ What the slider does to a disc of 7.7 hours, with layers of 6 to 9 minutes and o
 
 Light (6 %/mm, 30 s) sees nothing to do on that disc. Where every layer takes less than a minute, Normal is Full already.
 
+### Steepest change
+
+How much the layer time may change per millimetre of height. Lower = a longer, softer gradient and more time added; too high = soft bands on the wall.
+
+![Steepest change](docs/img/settings/steepest-change.png)
+
+### Level around a slow layer
+
+On an even wall the layers so far above and below a single slow layer (a bridge, a solid layer) take as long as it does, the gradient begins after them; 0 = it begins at once. The part has a slit half way up; Steepest change is 10 here,
+so that it shows.
+
+![Level around a slow layer](docs/img/settings/level-around-a-slow-layer.png)
+
+### Full effect up to
+
+The longer a layer takes beyond this, the less a step in its time shows, and the bigger a step is left. Lower = less time added on slow prints.
+
+![Full effect up to](docs/img/settings/full-effect-up-to.png)
+
+### Slowest tower speed
+
+Where a layer is short of time the tower prints slower, but no slower than this; the rest of the time the printer waits above it. OrcaSlicer's Actual Speed view:
+
+![Slowest tower speed](docs/img/settings/slowest-tower-speed.png)
+
+### Pause above the tower
+
+Where the slowest tower is not enough, the printer waits above it and prints the tower after that. Off = such layers stay shorter, and the line stays on the wall.
+
+![Pause above the tower](docs/img/settings/pause-above-the-tower.png)
+
+### Slow potentially inside details first
+
+With this box ticked the walls and floors inside pockets, holes and boxes give the time first: where a layer is short, they slow
+down, to 10 mm/s at the least, and the tower takes only what is left. The inner walls that back the outside are not touched. The
+insides may get visible bands instead, and the plugin cannot tell the bottom of a pocket from the bottom of a vase, so the box is off by
+default. The disc below, Smoothing at Normal: 9 h 31 min instead of 9 h 43 min, no tower and no waiting (it had waits of up to 8 minutes).
+
 **It takes holes too, also those that something has to fit into.** On the disc below it lets go of every bayonet and bolt hole.
-If the part has such holes, leave the box off and mark the pockets one by one.
+If the part has such holes, leave the box off and mark the pockets one by one. In the picture (Actual Speed) the pockets
+print slowly, the tower faster, the outside as before.
+
+![Slow potentially inside details first](docs/img/settings/slow-potentially-inside-details-first.png)
+
+### Distance to the part
+
+How far beside the parts the plugin's own tower stands. OrcaSlicer's prime tower (several filaments) you move yourself.
+
+![Distance to the part](docs/img/settings/distance-to-the-part.png)
 
 ## What to even, and what not
 

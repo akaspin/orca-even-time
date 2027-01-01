@@ -59,6 +59,7 @@ RAMP_MAX = 20.0            # % of the outer wall length spent speeding up or slo
 COOL_SHARE = 0.25          # the cooling slowdown sets the wall speed only when its layers hold this share of the wall
 LAYER_MARGIN = 1.3         # layer time kept this far above slow_down_layer_time (the slicer's estimate runs short)
 LAYER_SHARE = 1.0          # %: layers shorter than that do not steer the pick while they hold no more of the outer wall
+LAYER_HOLD = 0.3           # a layer starts to hold the walls at the floor and holds them in full this share above it
 SPEED_MIN = 20.0
 FEATURE_SPEED = {"sparse infill": "sparse_infill_speed", "internal solid infill": "internal_solid_infill_speed",
                  "top surface": "top_surface_speed", "bottom surface": "internal_solid_infill_speed",
@@ -829,7 +830,9 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
     wall stays even (speed spread within CV_GOAL or 1 point above what the geometry gives at the
     lowest speed), spends at most RAMP_MAX % of its length speeding up and slowing down, and no
     layer gets shorter than layer_floor seconds that was not already shorter at the lowest speed, but
-    for a few (LAYER_SHARE): the cooling slowdown takes care of those.
+    for a few (LAYER_SHARE): the cooling slowdown takes care of those. A layer that only just makes the
+    floor at the lowest speed holds the walls only in part (LAYER_HOLD): all or nothing there made
+    45, 20 or 75 mm/s of the same walls with 0.7, 1 or 5 s added to every layer.
     tops: {layer: seconds of its top surfaces}, left out of that "already shorter": else a slower top
     surface makes a tiny layer count, and it alone holds the walls of the whole part down (45 -> 35).
     outer / inner: wall segments without the cooling slowdown (_unslow). The planner is re-run on
@@ -879,7 +882,12 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
     lo = sim(v_min)
     cv_goal = max(cv_goal, lo["cv"] + 1.0)
     rest = {la: layer_times.get(la, 0.0) - t for la, t in wall_base.items()}
-    short0 = {la for la, t in lo["lt"].items() if rest[la] - (tops or {}).get(la, 0.0) + t < layer_floor}
+    need = {}                             # {layer: the time it must keep}
+    for la, t in lo["lt"].items():
+        hold = min(1.0, (rest[la] - (tops or {}).get(la, 0.0) + t - layer_floor) / (LAYER_HOLD * layer_floor))
+        if hold > 0:
+            free = min(layer_floor, rest[la] + sim(v_top)["lt"][la])
+            need[la] = free + hold * (layer_floor - free)
 
     # one layer at the tip of a post (0.02 % of the wall) held a plate of 20 parts at 25 mm/s: 11 h -> 18.5 h
     wall_len: dict = {}
@@ -891,7 +899,7 @@ def _joint_for(outer, inner, layer_times, cfg, v_top, dq_max, layer_floor, cv_go
         m = sim(v)
         return (m["cv"] <= cv_goal and m["ramp"] <= RAMP_MAX
                 and sum(wall_len.get(la, 0.0) for la, t in m["lt"].items()
-                        if la not in short0 and rest[la] + t < layer_floor) <= few)
+                        if rest[la] + t < need.get(la, 0.0) - 1e-9) <= few)
 
     cands = [v_min + 5 * k for k in range(int((v_top - v_min) // 5) + 1)]
     i, j, best = 0, len(cands) - 1, v_min
